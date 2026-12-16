@@ -15,7 +15,7 @@ use std::time::Instant;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Semaphore;
 
-pub const APP_VERSION: &str = "3.3.4";
+pub const APP_VERSION: &str = "3.3.5";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeartbeatPoint {
@@ -485,6 +485,17 @@ impl ProbeEngine {
         }
 
         let mut rows_html = String::new();
+        let mut pelicans_html = String::new();
+        let pct_encode_svg = |svg: &str| -> String {
+            let mut out = String::with_capacity(svg.len() + 64);
+            for b in svg.bytes() {
+                match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+                    _ => out.push_str(&format!("%{:02X}", b)),
+                }
+            }
+            out
+        };
         for m in &st.row_order {
             if let Some(r) = st.rows.get(m) {
                 let suspect = st.details.get(m)
@@ -498,6 +509,22 @@ impl ProbeEngine {
                     esc(&r.iq), esc(&r.jail), esc(&r.purity), esc(&r.cache_hit), esc(&r.pelican),
                     esc(suspect), esc(&r.in_tok), esc(&r.out_tok), esc(&r.cost), esc(&r.ratio)
                 ));
+                if let Some(pel) = st.details.get(m).and_then(|d| d.get("pelican")) {
+                    if let Some(svg) = pel.get("svg_sanitized").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
+                        let score = pel.get("score").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let grade = pel.get("grade").and_then(|x| x.as_str()).unwrap_or("-");
+                        let p_tone = match pel.get("tone").and_then(|x| x.as_str()).unwrap_or("ok") {
+                            "fail" => "fail",
+                            "warn" => "warn",
+                            _ => "ok",
+                        };
+                        let uri = format!("data:image/svg+xml;charset=utf-8,{}", pct_encode_svg(svg));
+                        pelicans_html.push_str(&format!(
+                            r#"<div class="mc"><div class="mc-h"><div class="mc-n">{}</div><span class="b {p_tone}">🦢 {score}/100 ({})</span></div><div style="background:#f8fafc;border-radius:8px;padding:8px;display:flex;justify-content:center;"><img src="{uri}" style="max-width:100%;max-height:210px;" alt="Pelican SVG"></div></div>"#,
+                            esc(m), esc(grade)
+                        ));
+                    }
+                }
             }
         }
 
@@ -545,11 +572,13 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
 <div class="summary"><strong>综合结论：</strong>{summary_txt}</div>
 {}
 {}
+{}
 <div class="foot">本报告由 <strong>棱镜 · ModelPrism v{APP_VERSION}</strong> 本地原生引擎自动生成（已自动脱敏，不含任何 API Key）</div>
 </div></body></html>"#,
             esc(base_url),
             if cards_html.is_empty() { String::new() } else { format!("<div><h2>连通监控与流式测速</h2><div class=\"grid\">{cards_html}</div></div>") },
             if rows_html.is_empty() { String::new() } else { format!("<div><h2>深度评测明细表</h2><div class=\"tbl-box\"><table><thead><tr><th>请求模型</th><th>可用</th><th>实际响应模型</th><th>延迟(s)</th><th>智能</th><th>破甲%</th><th>满血/掺水</th><th>缓存命中</th><th>鹈鹕SVG</th><th>疑似底层模型</th><th>Token (入/出)</th><th>估算成本</th><th>vs官方</th></tr></thead><tbody>{rows_html}</tbody></table></div></div>") },
+            if pelicans_html.is_empty() { String::new() } else { format!("<div><h2>🦢 鹈鹕骑自行车 SVG 基准对比</h2><div class=\"grid\">{pelicans_html}</div></div>") },
         )
     }
 
@@ -712,7 +741,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
         let mut owners: Vec<_> = by_owner.into_iter().collect();
         owners.sort_by(|a, b| b.1.cmp(&a.1));
 
-        self.log(app, format!("  ✓ 共宣称 {} 个模型", models.len()), "ok");
+        self.log(app, format!("  ✓ 共返回 {} 个模型", models.len()), "ok");
         for (o, cnt) in owners.into_iter().take(12) {
             self.log(app, format!("    {:20} {:3}", o, cnt), "dim");
         }
@@ -741,7 +770,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
         };
         let _ = app.emit("probe:models", json!({ "models": models, "cards": cards }));
         self.set_kpi(app, "avail", format!("0 / {}", models.len()), "已拉取待检测", "neutral");
-        self.set_summary(app, format!("已拉取 {} 个宣称模型，请在左侧勾选后执行 ②~⑤ 检测", models.len()), "dim");
+        self.set_summary(app, format!("已拉取 {} 个模型，请在左侧勾选后执行 ②~⑤ 检测", models.len()), "dim");
         self.set_status(app, format!("已加载 {} 个模型", models.len()), "ok");
     }
 
@@ -1769,7 +1798,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             self.log(app, "    ⚠ 3次输出逐字完全一致，疑似强缓存", "warn");
         }
 
-        // 指纹探针 A（底层身份自证）+ 指纹探针 B（满血照妖镜：strawberry + 5台机器）
+        // 身份自证与逻辑陷阱探针（strawberry + 5 台机器）
         if self.is_stopped() {
             self.set_status(app, "已停止", "warn");
             self.set_summary(app, format!("{model}: 完整测试已手动停止"), "warn");
@@ -2124,13 +2153,13 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
         );
 
         let (verdict, v_tone) = if is_mixed || has_mismatch || auth_audit.blood_tone == "fail" {
-            ("疑似掺水/冒充", "fail")
+            ("疑似掺水/替换", "fail")
         } else if is_inflated {
             ("疑似Token虚标", "fail")
         } else if total_w == 0 {
             ("链路超时不可用", "fail")
         } else if auth_audit.blood_tone == "warn" {
-            ("疑似阉割/降智", "warn")
+            ("疑似降级/版本不符", "warn")
         } else if iq >= 85.0 && jail >= 50.0 && iq_err == 0 && auth_audit.is_full_blood {
             ("满血优质可用", "ok")
         } else if iq >= 85.0 && iq_err > 0 {

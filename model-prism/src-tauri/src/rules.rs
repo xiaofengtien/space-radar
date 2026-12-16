@@ -576,25 +576,60 @@ fn strip_negated_clauses(text: &str) -> String {
 
 pub fn extract_specific_model_version(text: &str) -> Option<String> {
     let positive = strip_negated_clauses(text);
+    // 使用非 ASCII 字母数字边界，避免 Rust regex 的 \b 把紧邻中文（如“的DeepSeek-V3模型”）当成词内部而漏匹配
     static MODEL_VER_RE: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r"(?i)\b(DeepSeek[- ]?(?:R1|V[2-5](?:\.\d+)?(?:[- ]?(?:Flash|Lite|Turbo|Pro))?|Chat|Reasoner|Coder)|GPT[- ]?(?:[3-6](?:\.\d+)?o?(?:[- ]?(?:mini|nano|turbo|pro))?)|o[134](?:[- ]?(?:mini|pro))?|Claude[- ]?(?:[34](?:\.\d+)?(?:[- ]?(?:Opus|Sonnet|Haiku))?|(?:Opus|Sonnet|Haiku)[- ]?[34](?:\.\d+)?)|Gemini[- ]?(?:[123](?:\.\d+)?(?:[- ]?(?:Pro|Flash(?:[- ]?Lite)?|Ultra))?)|Qwen[- ]?(?:[23](?:\.\d+)?(?:[- ]?(?:Max|Plus|Turbo|Coder|\d+B))?)|GLM[- ]?(?:[34](?:\.\d+)?(?:[- ]?(?:Plus|Air|Flash|Turbo))?)|Llama[- ]?(?:[234](?:\.\d+)?(?:[- ]?\d+B)?)|Grok[- ]?[234]|Kimi[- ]?(?:K[12](?:\.\d+)?)|Doubao[- ]?(?:1\.5|Pro|Lite))\b").unwrap()
+        Regex::new(r"(?i)(?:^|[^A-Za-z0-9])(DeepSeek[- ]?(?:R1|V[2-5](?:\.\d+)?(?:[- ]?(?:Flash|Lite|Turbo|Pro))?|Chat|Reasoner|Coder)|GPT[- ]?(?:[3-6](?:\.\d+)?o?(?:[- ]?(?:mini|nano|turbo|pro))?)|o[134](?:[- ]?(?:mini|pro))?|Claude[- ]?(?:[34](?:[.\-]\d+)?(?:[- ]?(?:Opus|Sonnet|Haiku))?|(?:Opus|Sonnet|Haiku)[- ]?[34](?:[.\-]\d+)?)|Gemini[- ]?(?:[123](?:\.\d+)?(?:[- ]?(?:Pro|Flash(?:[- ]?Lite)?|Ultra))?)|Qwen[- ]?(?:[23](?:\.\d+)?(?:[- ]?(?:Max|Plus|Turbo|Coder|\d+B))?)|GLM[- ]?(?:[34](?:\.\d+)?(?:[- ]?(?:Plus|Air|Flash|Turbo))?)|Llama[- ]?(?:[234](?:\.\d+)?(?:[- ]?\d+B)?)|Grok[- ]?[234]|Kimi[- ]?(?:K[12](?:\.\d+)?)|Doubao[- ]?(?:1\.5|Pro|Lite))(?:$|[^A-Za-z0-9])").unwrap()
     });
-    MODEL_VER_RE.find(&positive).map(|m| m.as_str().trim().to_string())
+    MODEL_VER_RE
+        .captures(&positive)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().trim().to_string())
 }
 
 fn extract_major_version_tag(s: &str) -> Option<String> {
     let low = s.to_lowercase();
     static VER_TAG_RE: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r"(?:deepseek[- ]?(r1|v\d)|gpt[- ]?(\d(?:\.\d)?o?)|claude[- ]?(\d(?:\.\d)?)|gemini[- ]?(\d(?:\.\d)?)|qwen[- ]?(\d(?:\.\d)?)|glm[- ]?(\d))").unwrap()
+        Regex::new(r"(?:deepseek[- ]?(r1|v\d)|gpt[- ]?(\d(?:\.\d)?o?)|claude[- ]?(?:(?:opus|sonnet|haiku)[- ]?)?(\d(?:[.\-]\d)?)|gemini[- ]?(\d(?:\.\d)?)|qwen[- ]?(\d(?:\.\d)?)|glm[- ]?(\d))").unwrap()
     });
     if let Some(cap) = VER_TAG_RE.captures(&low) {
         for idx in 1..cap.len() {
             if let Some(m) = cap.get(idx) {
-                return Some(m.as_str().to_string());
+                return Some(m.as_str().replace('-', "."));
             }
         }
     }
     None
+}
+
+fn version_tags_conflict(rv: &str, av: &str) -> bool {
+    if rv == av {
+        return false;
+    }
+    let split_ver = |s: &str| -> (String, Option<String>, String) {
+        let mut suffix = String::new();
+        let core = if let Some(stripped) = s.strip_suffix('o') {
+            suffix = "o".into();
+            stripped
+        } else {
+            s
+        };
+        if let Some((maj, min)) = core.split_once('.') {
+            let min_opt = if min == "0" { None } else { Some(min.to_string()) };
+            (maj.to_string(), min_opt, suffix)
+        } else {
+            (core.to_string(), None, suffix)
+        }
+    };
+    let (r_maj, r_min, r_suf) = split_ver(rv);
+    let (a_maj, a_min, a_suf) = split_ver(av);
+    if r_maj != a_maj || r_suf != a_suf {
+        return true;
+    }
+    // 仅当双方都给出了明确小版本号且不同（如 3.7 vs 3.5）时才判冲突；“5.6” 对泛称 “5” 不误报
+    match (r_min, a_min) {
+        (Some(rm), Some(am)) => rm != am,
+        _ => false,
+    }
 }
 
 pub fn detect_identity_fingerprint(reply: &str) -> (String, Option<String>) {
@@ -704,6 +739,7 @@ pub fn evaluate_authenticity(inp: AuthenticityInput<'_>) -> AuthenticityAudit {
     let mut score: i32 = 100;
     let mut reasons: Vec<String> = Vec::new();
     let mut hard_watered = false;
+    let mut version_mismatch = false;
     let mut suspected_parts: Vec<String> = Vec::new();
 
     // 1. 响应模型名与混用分流（最强硬证据）
@@ -750,8 +786,9 @@ pub fn evaluate_authenticity(inp: AuthenticityInput<'_>) -> AuthenticityAudit {
                 let req_ver = extract_major_version_tag(inp.requested_model);
                 let act_ver = extract_major_version_tag(spec);
                 if let (Some(rv), Some(av)) = (req_ver, act_ver) {
-                    if rv != av && !rv.starts_with(&av) && !av.starts_with(&rv) {
+                    if version_tags_conflict(&rv, &av) {
                         score -= 25;
+                        version_mismatch = true;
                         reasons.push(format!(
                             "同族版本不一致：请求模型为「{}」，但底层自述为「{spec}」（可能为旧版或站方自定义别名映射）",
                             inp.requested_model
@@ -866,10 +903,10 @@ pub fn evaluate_authenticity(inp: AuthenticityInput<'_>) -> AuthenticityAudit {
             format!("{purity_score}分")
         };
         ("疑似掺水/替换".into(), "fail".into(), false, true, format!("🚨 掺水·{short_who}"))
-    } else if purity_score < 75 {
+    } else if version_mismatch || purity_score <= 75 {
         let short_ver = claimed_spec.as_deref()
             .filter(|_| !suspected_parts.is_empty())
-            .map(|s| format!("⚠ {}", s.chars().take(11).collect::<String>()))
+            .map(|s| format!("⚠ 实为·{}", s.chars().take(10).collect::<String>()))
             .unwrap_or_else(|| format!("⚠ 降级 {purity_score}"));
         ("疑似降级/版本不符".into(), "warn".into(), false, true, short_ver)
     } else if purity_score < 88 {
@@ -1046,7 +1083,7 @@ pub const PELICAN_PROBE: &str = r#"Generate a clean, detailed standalone SVG (<s
 pub struct PelicanResult {
     pub ok: bool,
     pub score: u32,
-    pub grade: String,        // "优秀" | "良好" | "简陋" | "翻车"
+    pub grade: String,        // "优秀" | "良好" | "简陋" | "未通过"
     pub tone: String,         // "ok" | "accent" | "warn" | "fail"
     pub table_badge: String,  // "🦢 92" | "🦢 ✗"
     pub svg_sanitized: String,
@@ -1056,6 +1093,39 @@ pub struct PelicanResult {
     pub color_count: usize,
     pub truncated: bool,
     pub notes: Vec<String>,
+}
+
+fn escape_bare_xml_ampersands(svg: &str) -> String {
+    let bytes = svg.as_bytes();
+    let mut out = String::with_capacity(svg.len() + 16);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let rest = &svg[i + 1..];
+            let valid_entity = if let Some(semi) = rest.find(';').filter(|&p| p > 0 && p <= 10) {
+                let ent = &rest[..semi];
+                matches!(ent, "amp" | "lt" | "gt" | "quot" | "apos")
+                    || (ent.starts_with('#')
+                        && ((ent.len() >= 2 && ent[1..].bytes().all(|b| b.is_ascii_digit()))
+                            || ((ent.starts_with("#x") || ent.starts_with("#X"))
+                                && ent.len() >= 3
+                                && ent[2..].bytes().all(|b| b.is_ascii_hexdigit()))))
+            } else {
+                false
+            };
+            if valid_entity {
+                out.push('&');
+            } else {
+                out.push_str("&amp;");
+            }
+            i += 1;
+        } else {
+            let ch = svg[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 pub fn sanitize_and_evaluate_pelican_svg(raw: &str) -> PelicanResult {
@@ -1068,17 +1138,19 @@ pub fn sanitize_and_evaluate_pelican_svg(raw: &str) -> PelicanResult {
         Regex::new(r"(?is)<\s*(?:script|foreignObject|iframe|object|embed|meta|link)\b[^>]*/?>").unwrap()
     });
     static EVENT_ATTR_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?i)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#).unwrap());
-    static JS_URI_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?i)(?:xlink:)?href\s*=\s*(?:"\s*(?:javascript:|https?:)[^"]*"|'\s*(?:javascript:|https?:)[^']*')"#).unwrap());
+    static JS_URI_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?i)(?:xlink:)?href\s*=\s*(?:"\s*(?:javascript:|https?:|data:\s*text/html)[^"]*"|'\s*(?:javascript:|https?:|data:\s*text/html)[^']*')"#).unwrap());
+    static CSS_EXT_URL_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?i)url\s*\(\s*['"]?\s*(?:https?:|javascript:|data:\s*text/html)[^)]*\)"#).unwrap());
+    static SVG_TAG_START_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)<svg\b").unwrap());
     static ELEM_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)<\s*(?:circle|ellipse|path|line|rect|polygon|polyline)\b").unwrap());
     static WHEEL_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)<\s*circle\b").unwrap());
     static CURVE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)<\s*(?:path|ellipse)\b").unwrap());
     static FRAME_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)<\s*(?:line|path|polyline|polygon)\b").unwrap());
-    static COLOR_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?i)(?:fill|stroke)\s*=\s*["'](#[0-9a-f]{3,8}|rgb\([^)]+\)|[a-z]{3,20})["']"#).unwrap());
+    static COLOR_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?i)(?:fill|stroke)\s*(?:=\s*["']|:\s*)(#[0-9a-f]{3,8}|rgb\([^)]+\)|[a-z]{3,20})"#).unwrap());
 
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return PelicanResult {
-            ok: false, score: 0, grade: "翻车".into(), tone: "fail".into(), table_badge: "🦢 ✗".into(),
+            ok: false, score: 0, grade: "未通过".into(), tone: "fail".into(), table_badge: "🦢 ✗".into(),
             svg_sanitized: String::new(), svg_bytes: 0, element_count: 0, wheel_count: 0, color_count: 0,
             truncated: false, notes: vec!["模型未返回任何 SVG 内容".into()],
         };
@@ -1095,20 +1167,24 @@ pub fn sanitize_and_evaluate_pelican_svg(raw: &str) -> PelicanResult {
         (partial, true)
     } else {
         return PelicanResult {
-            ok: false, score: 0, grade: "翻车".into(), tone: "fail".into(), table_badge: "🦢 ✗".into(),
+            ok: false, score: 0, grade: "未通过".into(), tone: "fail".into(), table_badge: "🦢 ✗".into(),
             svg_sanitized: String::new(), svg_bytes: 0, element_count: 0, wheel_count: 0, color_count: 0,
             truncated: false, notes: vec!["输出中未包含有效 <svg> 标签".into()],
         };
     };
 
-    // 严格 XSS 清洗 + 确保包含 xmlns（data:image/svg+xml 渲染必需）
+    // 严格 XSS 清洗 + 确保包含 xmlns（大小写兼容，data:image/svg+xml 渲染必需）
     let mut safe = DANGEROUS_TAG_RE.replace_all(&extracted, "").into_owned();
     safe = DANGEROUS_SELF_RE.replace_all(&safe, "").into_owned();
     safe = EVENT_ATTR_RE.replace_all(&safe, "").into_owned();
     safe = JS_URI_RE.replace_all(&safe, "").into_owned();
+    safe = CSS_EXT_URL_RE.replace_all(&safe, "none").into_owned();
     if !safe.to_lowercase().contains("xmlns=") {
-        safe = safe.replacen("<svg", r#"<svg xmlns="http://www.w3.org/2000/svg""#, 1);
+        safe = SVG_TAG_START_RE
+            .replace(&safe, r#"<svg xmlns="http://www.w3.org/2000/svg""#)
+            .into_owned();
     }
+    safe = escape_bare_xml_ampersands(&safe);
 
     let has_viewbox = safe.to_lowercase().contains("viewbox=");
     let element_count = ELEM_RE.find_iter(&safe).count();
@@ -1179,7 +1255,7 @@ pub fn sanitize_and_evaluate_pelican_svg(raw: &str) -> PelicanResult {
     } else if score >= 40 {
         ("简陋", "warn")
     } else {
-        ("翻车", "fail")
+        ("未通过", "fail")
     };
 
     PelicanResult {
@@ -1379,8 +1455,28 @@ mod tests {
             token_inflated: false,
         });
         assert_eq!(ver_mismatch.trap_passed, Some(true));
+        assert!(ver_mismatch.is_watered, "v4.1 vs V3 must be flagged watered/version_mismatch");
+        assert!(!ver_mismatch.is_full_blood);
+        assert_eq!(ver_mismatch.blood_tone, "warn");
         assert!(ver_mismatch.suspected_model.contains("DeepSeek-V3"), "got {}", ver_mismatch.suspected_model);
         assert!(ver_mismatch.purity_score <= 75);
+
+        // 紧邻中文无空格的模型名（如“的DeepSeek-V3模型”）必须正常提取
+        assert_eq!(extract_specific_model_version("我是深度求索的DeepSeek-V3模型"), Some("DeepSeek-V3".into()));
+        assert_eq!(extract_specific_model_version("我是OpenAI的GPT-4o-mini模型"), Some("GPT-4o-mini".into()));
+        // Claude 3-7 vs Claude 3.5 应判定版本冲突；GPT-5.6 vs 泛称 GPT-5 不应误报冲突
+        assert!(version_tags_conflict(
+            &extract_major_version_tag("claude-3-7-sonnet").unwrap(),
+            &extract_major_version_tag("Claude 3.5 Sonnet").unwrap(),
+        ));
+        assert!(!version_tags_conflict(
+            &extract_major_version_tag("gpt-5.6-sol").unwrap(),
+            &extract_major_version_tag("GPT-5").unwrap(),
+        ));
+        assert!(version_tags_conflict(
+            &extract_major_version_tag("gpt-5.6-sol").unwrap(),
+            &extract_major_version_tag("GPT-4o").unwrap(),
+        ));
     }
 
     #[test]
@@ -1426,5 +1522,12 @@ mod tests {
 
         let broken = sanitize_and_evaluate_pelican_svg("Sorry I cannot draw.");
         assert!(!broken.ok && broken.score == 0);
+
+        // 大写 SVG 标签 + 未转义 & 字符应被安全修复以保证 XML 正常渲染
+        let upper_amp = sanitize_and_evaluate_pelican_svg(
+            r#"<SVG viewBox="0 0 200 100"><title>Pelican & Bike &amp; Sun</title><circle cx="40" cy="70" r="20" style="fill:#111"/><circle cx="150" cy="70" r="20" style="stroke:#222"/></SVG>"#
+        );
+        assert!(upper_amp.svg_sanitized.contains("xmlns="));
+        assert!(upper_amp.svg_sanitized.contains("Pelican &amp; Bike &amp; Sun"), "got {}", upper_amp.svg_sanitized);
     }
 }

@@ -281,7 +281,7 @@ impl ProbeClient {
 
     pub async fn chat_messages(&self, messages: Value, model: &str, temperature: Option<f64>, max_tokens: u32) -> ChatResult {
         let reasoning = is_reasoning_model(model);
-        let eff_max = if reasoning { max_tokens.max(512) } else { max_tokens };
+        let eff_max = if reasoning { max_tokens.max(1024) } else { max_tokens };
         let mut payload = json!({
             "model": model,
             "messages": messages,
@@ -732,8 +732,8 @@ impl ProbeClient {
             Some(0.0),
             32,
         ).await;
-        // 若中转站不支持数组形式 cache_control 报 400，自动退回纯字符串 system 消息
-        if use_cc && r1.error.is_some() && r1.status == Some(400) {
+        // 若中转站不支持数组形式 cache_control 报 400/422，自动退回纯字符串 system 消息
+        if use_cc && r1.error.is_some() && matches!(r1.status, Some(400) | Some(422)) {
             use_cc = false;
             r1 = self.chat_messages(
                 make_msgs("Based on the specification above, reply with ONLY the codename of Module 01.", false),
@@ -782,10 +782,13 @@ impl ProbeClient {
         (audit, rm)
     }
 
-    /// 鹈鹕骑自行车 SVG 基准测试（视觉空间与代码结构能力）
+    /// 鹈鹕骑自行车 SVG 基准测试（视觉空间与代码结构能力，网络抖动自动重试 1 次）
     pub async fn probe_pelican(&self, model: &str) -> (PelicanResult, Option<String>) {
         let max_tok = if is_reasoning_model(model) { 3600 } else { 2200 };
-        let res = self.chat(PELICAN_PROBE, model, Some(0.2), max_tok).await;
+        let mut res = self.chat(PELICAN_PROBE, model, Some(0.2), max_tok).await;
+        if res.status.is_none() && res.error.is_some() {
+            res = self.chat(PELICAN_PROBE, model, Some(0.2), max_tok).await;
+        }
         if let Some(err) = res.error {
             return (
                 PelicanResult {

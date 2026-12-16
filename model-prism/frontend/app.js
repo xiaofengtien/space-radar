@@ -646,12 +646,12 @@
       const borderCol = tone === "fail" ? "rgba(239,68,68,0.52)" : (tone === "warn" ? "rgba(245,158,11,0.45)" : "rgba(16,185,129,0.42)");
       const pillCls = tone === "fail" ? "pill-fail" : (tone === "warn" ? "pill-warn" : (tone === "accent" ? "pill-accent" : "pill-ok"));
       html += `<div class="sec-box" style="border-color:${borderCol};">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
           <div class="sec-title" style="margin:0;">💎 模型真实性与满血度评估</div>
           <span class="pill ${pillCls}">满血可信度 ${esc(a.purity_score)} / 100 · ${esc(a.blood_level)}</span>
         </div>
         <div class="purity-track"><div class="purity-fill ${tone}" style="width:${Math.min(100, Math.max(4, Number(a.purity_score) || 0))}%"></div></div>
-        <div style="font-size:10.5px;color:var(--dim);margin-bottom:8px;">评分规则：100 分起扣（≥88 满血 · 75–87 基本满血 · 50–74 疑似降级/版本不符 · &lt;50 疑似掺水/替换）</div>
+        <div style="font-size:10.5px;color:var(--dim);margin-bottom:8px;">评分规则：100 分起扣（≥88 满血一致 · 76–87 基本满血 · 50–75 疑似降级/版本不符 · &lt;50 疑似掺水/替换）</div>
         <div class="auth-audit-grid">
           <div class="auth-audit-cell">
             <div class="auth-audit-lbl">是否满血</div>
@@ -753,7 +753,7 @@
       html += `<div class="sec-box"><div class="sec-title">实际响应模型分布</div>
         ${entries.map(([rm, cnt]) => {
           const pct = Math.round((cnt / total) * 100);
-          const warn = rm !== model && entries.length > 1;
+          const warn = (entries.length > 1 && rm !== model) || (!!d.mismatch && rm !== model);
           return `<div class="bar-row">
             <span style="min-width:155px;overflow:hidden;text-overflow:ellipsis;">${esc(rm)}</span>
             <div class="bar-track"><div class="bar-fill${warn ? " warn" : ""}" style="width:${pct}%"></div></div>
