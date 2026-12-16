@@ -1,0 +1,717 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>棱镜 · ModelPrism v3.3 Pro</title>
+<style>
+  :root {
+    --bg: #070b14;
+    --panel: #0d1320;
+    --card: #101827;
+    --inset: #090e1a;
+    --elevated: #172236;
+    --input: #0a101d;
+    --console: #050810;
+    --border: rgba(148, 163, 184, 0.14);
+    --border-strong: rgba(148, 163, 184, 0.24);
+    --border-focus: #38bdf8;
+    --text: #f1f5f9;
+    --text-sub: #cbd5e1;
+    --dim: #64748b;
+    --accent: #38bdf8;
+    --primary: #2563eb;
+    --ok: #22c55e;
+    --ok-bright: #10b981;
+    --ok-bg: rgba(16, 185, 129, 0.14);
+    --warn: #f59e0b;
+    --warn-bg: rgba(245, 158, 11, 0.14);
+    --fail: #ef4444;
+    --fail-bg: rgba(239, 68, 68, 0.15);
+    --head: #a78bfa;
+    --radius: 12px;
+    --radius-sm: 7px;
+    --mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Segoe UI", sans-serif;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 13px; line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+  input, select, pre, .console, .drawer-body { user-select: text; }
+
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(148,163,184,0.22); border-radius: 99px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(148,163,184,0.4); }
+
+  .app {
+    display: flex; flex-direction: column; width: 100%; max-width: 100vw; height: 100vh; padding: 10px; gap: 10px; overflow: hidden;
+    background:
+      radial-gradient(880px 300px at 14% -8%, rgba(56,189,248,0.08), transparent 60%),
+      radial-gradient(680px 260px at 84% -8%, rgba(16,185,129,0.07), transparent 60%),
+      var(--bg);
+  }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); min-width: 0; }
+
+  /* 顶部控制栏 */
+  .topbar { display: flex; flex-direction: column; gap: 8px; padding: 10px 14px; flex-shrink: 0; }
+  .topbar-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; }
+  .brand { display: flex; align-items: center; gap: 9px; min-width: 0; overflow: hidden; }
+  .brand-icon {
+    width: 28px; height: 28px; border-radius: 8px; flex-shrink: 0;
+    background: linear-gradient(135deg, rgba(56,189,248,0.22), rgba(16,185,129,0.22));
+    border: 1px solid rgba(56,189,248,0.38);
+    display: grid; place-items: center; color: var(--accent);
+  }
+  .brand h1 { font-size: 15px; font-weight: 700; letter-spacing: 0.3px; white-space: nowrap; }
+  .brand-en { font-family: var(--mono); font-size: 12px; font-weight: 600; color: var(--accent); white-space: nowrap; }
+  .badge-ver {
+    font-family: var(--mono); font-size: 10.5px; color: #34d399; white-space: nowrap;
+    background: rgba(16,185,129,0.12); border: 1px solid rgba(16,185,129,0.3);
+    padding: 1px 7px; border-radius: 99px;
+  }
+
+  .top-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .status-pill, .lic-pill {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    height: 26px; padding: 0 10px; border-radius: 99px;
+    background: var(--card); border: 1px solid var(--border);
+    font-size: 11.5px; line-height: 1; color: var(--text-sub); white-space: nowrap;
+  }
+  .lic-pill { cursor: pointer; transition: border-color 0.15s; }
+  .lic-pill:hover { border-color: var(--accent); color: var(--text); }
+  .lic-pill.ok { border-color: rgba(16,185,129,0.4); color: #6ee7b7; background: rgba(16,185,129,0.1); }
+  .lic-pill.warn { border-color: rgba(245,158,11,0.4); color: #fde68a; background: rgba(245,158,11,0.1); }
+
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dim); }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 8px rgba(34,197,94,0.7); }
+  .dot.accent { background: var(--accent); box-shadow: 0 0 8px rgba(56,189,248,0.75); animation: pulse 1.3s infinite; }
+  .dot.warn { background: var(--warn); box-shadow: 0 0 8px rgba(245,158,11,0.65); }
+  .dot.fail { background: var(--fail); box-shadow: 0 0 8px rgba(239,68,68,0.7); }
+  @keyframes pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.85); } }
+
+  /* 站点配置与连接行 */
+  .conn-row {
+    display: grid; grid-template-columns: 180px minmax(0, 1.05fr) minmax(0, 1.05fr) minmax(0, 0.62fr) auto;
+    gap: 7px; align-items: center; min-width: 0;
+  }
+  .profile-bar {
+    display: flex; align-items: center; gap: 4px; min-width: 0;
+    background: var(--input); border: 1px solid var(--border);
+    border-radius: var(--radius-sm); padding: 0 6px; height: 32px;
+  }
+  .profile-bar select {
+    flex: 1; min-width: 0; background: transparent; border: none; outline: none;
+    color: var(--text); font-size: 12px; cursor: pointer;
+  }
+  .profile-bar select option { background: #0d1320; color: #f1f5f9; }
+  .field {
+    display: flex; align-items: center; gap: 6px; min-width: 0;
+    background: var(--input); border: 1px solid var(--border);
+    border-radius: var(--radius-sm); padding: 0 9px; height: 32px;
+    transition: border-color 0.15s, box-shadow 0.15s;
+  }
+  .field:focus-within { border-color: var(--border-focus); box-shadow: 0 0 0 2px rgba(56,189,248,0.14); }
+  .field label { font-size: 11px; font-weight: 600; color: var(--dim); white-space: nowrap; }
+  .field input {
+    flex: 1; min-width: 0; background: transparent; border: none; outline: none;
+    color: var(--text); font-family: var(--mono); font-size: 12px;
+  }
+  .field input::placeholder { color: #475569; }
+  .icon-btn {
+    background: transparent; border: none; color: var(--dim); cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 24px; height: 24px; padding: 0; border-radius: 5px; flex-shrink: 0; line-height: 1;
+  }
+  .icon-btn:hover { color: var(--text); background: rgba(148,163,184,0.12); }
+
+  .ctrl-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
+  .btn-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .param-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    height: 30px; padding: 0 11px; border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong); background: var(--elevated);
+    color: var(--text); font-family: var(--sans); font-size: 12px; font-weight: 500; line-height: 1;
+    cursor: pointer; transition: all 0.15s ease; white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) { background: #22314c; border-color: rgba(148,163,184,0.42); }
+  .btn:active:not(:disabled) { transform: translateY(1px); }
+  .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  .btn-sm { height: 26px; padding: 0 9px; font-size: 11.5px; }
+  .btn-emerald {
+    background: linear-gradient(180deg, rgba(16,185,129,0.28), rgba(5,150,105,0.34));
+    border-color: rgba(16,185,129,0.55); color: #a7f3d0; font-weight: 600;
+  }
+  .btn-emerald:hover:not(:disabled) { background: rgba(16,185,129,0.42); border-color: #34d399; color: #fff; }
+  .btn-primary {
+    background: linear-gradient(180deg, #3b82f6, #2563eb);
+    border-color: #60a5fa; color: #fff; font-weight: 600;
+    box-shadow: 0 2px 10px rgba(37,99,235,0.35);
+  }
+  .btn-primary:hover:not(:disabled) { background: linear-gradient(180deg, #60a5fa, #2563eb); border-color: #93c5fd; }
+  .btn-danger { background: rgba(127, 29, 29, 0.72); border-color: rgba(239,68,68,0.55); color: #fecaca; }
+  .btn-danger:hover:not(:disabled) { background: rgba(153, 27, 27, 0.92); border-color: var(--fail); }
+  .btn-ghost { background: transparent; border-color: var(--border); color: var(--text-sub); }
+  .btn-ghost:hover:not(:disabled) { background: rgba(148,163,184,0.1); color: var(--text); }
+
+  .param { display: inline-flex; align-items: center; gap: 4px; height: 30px; font-size: 11.5px; line-height: 1; color: var(--dim); white-space: nowrap; }
+  .param input[type="number"], select.dark-select {
+    height: 26px; background: var(--input); border: 1px solid var(--border); border-radius: 6px;
+    color: var(--text); font-family: var(--mono); font-size: 11.5px; outline: none; padding: 0 6px;
+  }
+  .param input[type="number"] { width: 46px; text-align: center; padding: 0 2px; }
+  .toggle {
+    display: inline-flex; align-items: center; gap: 6px; height: 26px;
+    cursor: pointer; font-size: 12px; line-height: 1; color: var(--text-sub);
+    white-space: nowrap; user-select: none;
+  }
+  .conn-row .toggle { height: 32px; }
+  .param-group .toggle { height: 30px; }
+  .toggle-pill {
+    padding: 0 8px; border-radius: var(--radius-sm);
+    border: 1px solid transparent; transition: background 0.15s, border-color 0.15s;
+  }
+  .toggle-pill:hover { background: rgba(148,163,184,0.08); border-color: var(--border); color: var(--text); }
+  .toggle input[type="checkbox"], .model-item input[type="checkbox"] {
+    -webkit-appearance: none; appearance: none; margin: 0; flex-shrink: 0;
+    width: 14px; height: 14px; border-radius: 4px; cursor: pointer;
+    border: 1.5px solid rgba(148,163,184,0.42); background: var(--input);
+    display: inline-grid; place-items: center; position: relative;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .toggle input[type="checkbox"]:hover, .model-item input[type="checkbox"]:hover { border-color: var(--accent); }
+  .toggle input[type="checkbox"]:checked, .model-item input[type="checkbox"]:checked {
+    background: var(--accent); border-color: var(--accent);
+  }
+  .toggle input[type="checkbox"]:checked::after, .model-item input[type="checkbox"]:checked::after {
+    content: ""; width: 4px; height: 7px;
+    border: solid #06101f; border-width: 0 1.8px 1.8px 0;
+    transform: translateY(-0.5px) rotate(42deg);
+  }
+
+  .progress-track { height: 3px; background: rgba(148,163,184,0.1); border-radius: 99px; overflow: hidden; margin-top: -2px; }
+  .progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #10b981, #38bdf8, #a78bfa); transition: width 0.2s ease; }
+
+  /* 三栏工作区 */
+  .workspace {
+    flex: 1; min-height: 0; min-width: 0;
+    display: grid; grid-template-columns: minmax(195px, 235px) minmax(0, 1fr) minmax(245px, 310px); gap: 10px;
+  }
+  .pane { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
+  .pane-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    height: 44px; padding: 0 12px; border-bottom: 1px solid var(--border); flex-shrink: 0;
+  }
+  .pane-head.sub-head { height: 38px; border-top: 1px solid var(--border); }
+  .pane-actions { display: inline-flex; align-items: center; gap: 6px; height: 26px; flex-shrink: 0; }
+  .pane-title { font-size: 13px; font-weight: 600; line-height: 1; color: var(--text); display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+  .count-pill {
+    display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 99px;
+    font-family: var(--mono); font-size: 11px; line-height: 1; color: var(--accent); background: rgba(56,189,248,0.12); white-space: nowrap;
+  }
+
+  /* 左栏 */
+  .model-tools { padding: 8px 10px; display: flex; flex-direction: column; gap: 7px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+  .search-box { display: flex; align-items: center; gap: 6px; background: var(--input); border: 1px solid var(--border); border-radius: 6px; padding: 0 8px; height: 29px; }
+  .search-box:focus-within { border-color: var(--border-focus); }
+  .search-box input { flex: 1; min-width: 0; background: transparent; border: none; outline: none; color: var(--text); font-size: 12px; font-family: var(--mono); }
+  .owner-chips { display: flex; gap: 4px; flex-wrap: wrap; max-height: 52px; overflow-y: auto; }
+  .chip { font-size: 11px; padding: 2px 7px; border-radius: 99px; cursor: pointer; background: var(--card); border: 1px solid var(--border); color: var(--dim); }
+  .chip:hover { color: var(--text); border-color: var(--border-strong); }
+  .chip.active { background: rgba(56,189,248,0.15); border-color: rgba(56,189,248,0.5); color: var(--accent); }
+  .quick-btns { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+  .model-list { flex: 1; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 2px; }
+  .model-item { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 8px; border-radius: 6px; cursor: pointer; border: 1px solid transparent; font-family: var(--mono); font-size: 12px; line-height: 1; color: var(--text-sub); flex-shrink: 0; }
+  .model-item:hover { background: rgba(148,163,184,0.08); color: var(--text); }
+  .model-item.checked { background: rgba(56,189,248,0.1); border-color: rgba(56,189,248,0.28); color: var(--text); }
+  .model-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .empty-state { margin: auto; text-align: center; color: var(--dim); padding: 36px 16px; font-size: 12px; line-height: 1.7; }
+
+  /* 中栏视图头 */
+  .view-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 44px; padding: 0 12px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+  .seg-tabs { display: inline-flex; align-items: center; height: 28px; background: var(--inset); border: 1px solid var(--border); border-radius: 8px; padding: 2px; gap: 2px; }
+  .seg-tab {
+    display: inline-flex; align-items: center; justify-content: center; height: 22px;
+    border: none; background: transparent; color: var(--dim); font-family: var(--sans); font-size: 12px; font-weight: 600; line-height: 1;
+    padding: 0 12px; border-radius: 6px; cursor: pointer;
+  }
+  .seg-tab:hover { color: var(--text-sub); }
+  .seg-tab.active { background: var(--elevated); color: var(--text); box-shadow: 0 1px 4px rgba(0,0,0,0.35); }
+  .monitor-controls { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+  .op-badge { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: 99px; font-family: var(--mono); font-size: 11px; font-weight: 700; line-height: 1; letter-spacing: 0.4px; border: 1px solid var(--border); background: var(--card); color: var(--dim); white-space: nowrap; }
+  .op-badge.ok { background: rgba(16,185,129,0.12); border-color: rgba(16,185,129,0.38); color: #34d399; }
+  .op-badge.warn { background: rgba(245,158,11,0.12); border-color: rgba(245,158,11,0.38); color: #fbbf24; }
+  .op-badge.fail { background: rgba(239,68,68,0.14); border-color: rgba(239,68,68,0.42); color: #f87171; }
+  .refresh-pill { display: inline-flex; align-items: center; gap: 5px; background: var(--inset); border: 1px solid var(--border); border-radius: 7px; padding: 0 8px; height: 26px; font-family: var(--mono); font-size: 11px; line-height: 1; color: var(--text-sub); }
+  #countdown-txt:empty { display: none; }
+
+  .view-panel { flex: 1; min-height: 0; display: none; flex-direction: column; overflow: hidden; }
+  .view-panel.active { display: flex; }
+
+  /* 连通监控卡片墙 */
+  .monitor-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 12px; }
+  .monitor-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(262px, 1fr)); gap: 12px; }
+  .mcard {
+    background: linear-gradient(180deg, #111a2c 0%, #0d1423 100%);
+    border: 1px solid rgba(148,163,184,0.16); border-radius: 14px; padding: 14px; cursor: pointer;
+    display: flex; flex-direction: column; gap: 11px;
+    transition: border-color 0.16s, transform 0.16s, box-shadow 0.16s;
+  }
+  .mcard:hover { border-color: rgba(56,189,248,0.42); box-shadow: 0 8px 24px rgba(0,0,0,0.35); transform: translateY(-1px); }
+  .mcard.st-mixed { border-color: rgba(239,68,68,0.48); background: linear-gradient(180deg, #1f1219 0%, #120d16 100%); }
+  .mcard.st-fail { border-color: rgba(239,68,68,0.32); }
+  .mcard-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+  .mcard-id { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
+  .vendor-ico { width: 34px; height: 34px; border-radius: 10px; flex-shrink: 0; display: grid; place-items: center; background: rgba(16,185,129,0.14); border: 1px solid rgba(16,185,129,0.28); color: #34d399; }
+  .vendor-ico.v-anthropic { background: rgba(245,158,11,0.14); border-color: rgba(245,158,11,0.3); color: #fbbf24; }
+  .vendor-ico.v-google { background: rgba(56,189,248,0.14); border-color: rgba(56,189,248,0.3); color: #38bdf8; }
+  .vendor-ico.v-deepseek { background: rgba(99,102,241,0.18); border-color: rgba(129,140,248,0.35); color: #a5b4fc; }
+  .vendor-ico.v-qwen { background: rgba(167,139,250,0.16); border-color: rgba(167,139,250,0.32); color: #c4b5fd; }
+  .mcard-title-wrap { min-width: 0; flex: 1; }
+  .mcard-name { font-size: 13.5px; font-weight: 700; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mcard-meta { display: flex; align-items: center; gap: 6px; margin-top: 3px; min-width: 0; }
+  .vtag { font-size: 10.5px; font-weight: 600; padding: 0 6px; border-radius: 5px; background: rgba(16,185,129,0.15); color: #34d399; white-space: nowrap; }
+  .mcard-sub { font-family: var(--mono); font-size: 11px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mcard-sub.warn { color: #fca5a5; }
+  .st-badge { font-size: 11px; font-weight: 700; padding: 2px 9px; border-radius: 99px; white-space: nowrap; flex-shrink: 0; }
+  .st-badge.ok { background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.35); }
+  .st-badge.slow { background: rgba(245,158,11,0.16); color: #fbbf24; border: 1px solid rgba(245,158,11,0.35); }
+  .st-badge.mixed, .st-badge.fail { background: rgba(239,68,68,0.16); color: #fca5a5; border: 1px solid rgba(239,68,68,0.38); }
+  .st-badge.idle { background: rgba(148,163,184,0.12); color: var(--dim); border: 1px solid var(--border); }
+
+  /* 三项实时测速槽（TTFT / TPS / PING） */
+  .metric-tri { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .metric-box { background: var(--inset); border: 1px solid rgba(148,163,184,0.11); border-radius: 9px; padding: 8px 9px; min-width: 0; }
+  .metric-lbl { font-size: 10.5px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .metric-num { margin-top: 4px; font-family: var(--mono); font-size: 15.5px; font-weight: 700; color: var(--text); white-space: nowrap; }
+  .metric-unit { font-size: 10px; font-weight: 500; color: var(--dim); margin-left: 2px; }
+
+  .mcard-divider { height: 1px; background: rgba(148,163,184,0.1); }
+  .avail-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .avail-lbl { font-size: 11.5px; color: var(--dim); }
+  .avail-pct { font-family: var(--mono); font-size: 23px; font-weight: 800; letter-spacing: -0.6px; }
+  .avail-pct.ok { color: #22c55e; }
+  .avail-pct.warn { color: #f59e0b; }
+  .avail-pct.fail { color: #ef4444; }
+  .avail-pct.idle { color: var(--dim); font-size: 17px; }
+  .avail-pct small { font-size: 12.5px; font-weight: 600; opacity: 0.85; margin-left: 1px; }
+
+  .hb-wrap { display: flex; flex-direction: column; gap: 4px; }
+  .hb-head { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--dim); font-family: var(--mono); }
+  .hb-bars { display: flex; align-items: flex-end; justify-content: space-between; gap: 2px; height: 28px; padding: 2px 0; }
+  .hb-slot { flex: 1; height: 100%; display: flex; align-items: flex-end; justify-content: center; }
+  .hb-dot { width: 2.5px; height: 2.5px; border-radius: 50%; background: rgba(148,163,184,0.25); }
+  .hb-bar { width: 100%; max-width: 3.5px; border-radius: 2px; }
+  .hb-bar.ok { background: #10b981; }
+  .hb-bar.slow { background: #f59e0b; }
+  .hb-bar.fail, .hb-bar.mixed { background: #ef4444; }
+  .hb-axis { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 9.5px; color: #475569; letter-spacing: 0.6px; }
+
+  /* 深度评测表 */
+  .kpi-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; padding: 10px 12px 6px; flex-shrink: 0; min-width: 0; }
+  .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; position: relative; overflow: hidden; min-width: 0; }
+  .kpi::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px; background: var(--border-strong); }
+  .kpi.tone-ok::before { background: var(--ok); }
+  .kpi.tone-accent::before { background: var(--accent); }
+  .kpi.tone-head::before { background: var(--head); }
+  .kpi.tone-warn::before { background: var(--warn); }
+  .kpi.tone-fail::before { background: var(--fail); }
+  .kpi-label { font-size: 11px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kpi-val { font-family: var(--mono); font-size: 15.5px; font-weight: 700; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kpi.tone-ok .kpi-val { color: var(--ok); }
+  .kpi.tone-accent .kpi-val { color: var(--accent); }
+  .kpi.tone-head .kpi-val { color: var(--head); }
+  .kpi.tone-warn .kpi-val { color: var(--warn); }
+  .kpi.tone-fail .kpi-val { color: var(--fail); }
+  .kpi-sub { font-size: 10.5px; color: var(--dim); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .table-wrap { flex: 1; min-height: 0; min-width: 0; overflow: auto; margin: 4px 12px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--input); }
+  table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; }
+  thead th { position: sticky; top: 0; z-index: 2; background: var(--elevated); color: var(--text-sub); font-family: var(--sans); font-size: 11.5px; font-weight: 600; text-align: left; padding: 8px 9px; border-bottom: 1px solid var(--border-strong); cursor: pointer; white-space: nowrap; }
+  thead th:hover { color: var(--text); background: #21304b; }
+  thead th.num, tbody td.num { text-align: right; }
+  thead th.ctr, tbody td.ctr { text-align: center; }
+  tbody tr { border-bottom: 1px solid rgba(148,163,184,0.08); cursor: pointer; }
+  tbody tr:nth-child(even) { background: rgba(255,255,255,0.015); }
+  tbody tr:hover { background: rgba(56,189,248,0.08); }
+  tbody tr.tone-mixed { background: rgba(239,68,68,0.11); }
+  tbody td { padding: 8px 9px; white-space: nowrap; color: var(--text-sub); }
+  tbody td.col-model { color: var(--text); font-weight: 500; max-width: 190px; overflow: hidden; text-overflow: ellipsis; }
+  tbody td.col-resp { max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
+
+  .pill { display: inline-flex; align-items: center; justify-content: center; gap: 4px; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; line-height: 1.2; white-space: nowrap; flex-shrink: 0; }
+  .pill-ok { background: var(--ok-bg); color: var(--ok); }
+  .pill-warn { background: var(--warn-bg); color: var(--warn); }
+  .pill-fail { background: var(--fail-bg); color: #fca5a5; }
+  .cap-strip { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+
+  .summary-bar { margin: 0 12px 10px; padding: 8px 12px; border-radius: 8px; background: var(--card); border: 1px solid var(--border); font-size: 12px; color: var(--text-sub); flex-shrink: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .summary-bar.tone-ok { border-color: rgba(34,197,94,0.35); color: #bbf7d0; }
+  .summary-bar.tone-warn { border-color: rgba(245,158,11,0.35); color: #fde68a; }
+  .summary-bar.tone-fail { border-color: rgba(239,68,68,0.45); color: #fecaca; background: rgba(127,29,29,0.22); }
+
+  .console { flex: 1; min-height: 0; overflow-y: auto; background: var(--console); padding: 10px 12px; font-family: var(--mono); font-size: 11.5px; line-height: 1.55; }
+  .log-line { white-space: pre-wrap; word-break: break-word; }
+  .log-ts { color: #334155; margin-right: 6px; user-select: none; }
+  .log-ok { color: var(--ok); }
+  .log-warn { color: var(--warn); }
+  .log-fail { color: #f87171; }
+  .log-head { color: var(--head); font-weight: 600; }
+  .log-dim { color: var(--dim); }
+  .log-accent { color: var(--accent); }
+  .log-raw { color: #94a3b8; font-size: 11px; }
+
+  /* 诊断抽屉 */
+  .modal-backdrop { position: fixed; inset: 0; z-index: 50; background: rgba(2, 6, 23, 0.72); backdrop-filter: blur(4px); display: none; justify-content: flex-end; }
+  .modal-backdrop.open { display: flex; }
+  .drawer { width: min(680px, 92vw); height: 100%; background: var(--panel); border-left: 1px solid var(--border-strong); display: flex; flex-direction: column; box-shadow: -12px 0 40px rgba(0,0,0,0.5); }
+  .drawer-head { padding: 14px 18px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .drawer-title { font-family: var(--mono); font-size: 14px; font-weight: 700; }
+  .drawer-body { flex: 1; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 14px; }
+  .sec-box { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+  .sec-title { font-size: 12px; font-weight: 600; color: var(--accent); margin-bottom: 8px; }
+  .bar-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; font-family: var(--mono); font-size: 12px; }
+  .bar-track { flex: 1; height: 8px; background: var(--input); border-radius: 99px; overflow: hidden; }
+  .bar-fill { height: 100%; background: var(--accent); border-radius: 99px; }
+  .bar-fill.warn { background: var(--fail); }
+  .mini-tbl { width: 100%; border-collapse: collapse; font-size: 11.5px; font-family: var(--mono); }
+  .mini-tbl th, .mini-tbl td { padding: 7px 10px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; vertical-align: top; }
+  .mini-tbl thead th { position: static; background: rgba(23,34,54,0.65); color: var(--dim); font-family: var(--sans); cursor: default; }
+  .mini-tbl thead th:hover { background: rgba(23,34,54,0.65); color: var(--dim); }
+  .mini-tbl td.ctr, .mini-tbl th.ctr { text-align: center; }
+  .mini-tbl td.col-wrap { white-space: normal; word-break: break-word; line-height: 1.55; width: 100%; color: var(--text-sub); }
+  pre.raw-json { background: var(--console); border: 1px solid var(--border); border-radius: 6px; padding: 10px; font-family: var(--mono); font-size: 11px; color: var(--text-sub); overflow-x: auto; max-height: 260px; }
+
+  /* 居中弹窗（卡密激活 / 站点保存） */
+  .center-overlay {
+    position: fixed; inset: 0; z-index: 70;
+    background: radial-gradient(circle at 50% 25%, rgba(15,23,42,0.88), rgba(5,8,16,0.96));
+    backdrop-filter: blur(10px);
+    display: none; align-items: center; justify-content: center; padding: 20px;
+  }
+  .center-overlay.open { display: flex; }
+  .auth-card {
+    width: 100%; max-width: 440px;
+    background: linear-gradient(180deg, #111a2e, #0c1220);
+    border: 1px solid rgba(56,189,248,0.28); border-radius: 16px;
+    padding: 26px 26px 22px; box-shadow: 0 24px 60px rgba(0,0,0,0.65);
+    display: flex; flex-direction: column; gap: 15px;
+  }
+  .auth-logo { display: flex; align-items: center; gap: 12px; }
+  .auth-logo .brand-icon { width: 42px; height: 42px; border-radius: 12px; }
+  .auth-title { font-size: 18px; font-weight: 700; }
+  .auth-sub { font-size: 12px; color: var(--dim); margin-top: 2px; }
+  .mc-box {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    background: var(--inset); border: 1px solid var(--border); border-radius: 9px;
+    padding: 9px 12px; font-family: var(--mono); font-size: 13px;
+  }
+  .auth-input {
+    width: 100%; height: 40px; padding: 0 12px;
+    background: var(--inset); border: 1px solid var(--border-strong); border-radius: 9px;
+    color: var(--text); font-family: var(--mono); font-size: 14px; letter-spacing: 0.8px; outline: none;
+  }
+  .auth-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56,189,248,0.18); }
+  .auth-msg { font-size: 12px; min-height: 18px; color: var(--dim); }
+  .auth-msg.err { color: #fca5a5; }
+  .auth-msg.ok { color: #6ee7b7; }
+  .auth-foot { font-size: 11px; color: #475569; text-align: center; }
+
+  .toast {
+    position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%) translateY(20px);
+    background: var(--elevated); border: 1px solid var(--border-strong); color: var(--text);
+    padding: 8px 16px; border-radius: 8px; font-size: 12.5px; z-index: 95;
+    opacity: 0; pointer-events: none; transition: all 0.2s; box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="card topbar">
+    <div class="topbar-head">
+      <div class="brand">
+        <div class="brand-icon">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="12 3 3 19 21 19 12 3"/>
+            <line x1="2" y1="13" x2="8.5" y2="11" stroke="#f8fafc"/>
+            <line x1="15.5" y1="11" x2="22" y2="8.5" stroke="#38bdf8"/>
+            <line x1="16.5" y1="13" x2="22" y2="13" stroke="#10b981"/>
+            <line x1="17.5" y1="15" x2="22" y2="17.5" stroke="#a78bfa"/>
+          </svg>
+        </div>
+        <h1>棱镜</h1>
+        <span class="brand-en">ModelPrism</span>
+        <span class="badge-ver">v3.3 Pro</span>
+      </div>
+      <div class="top-actions">
+        <button type="button" class="lic-pill" id="btn-lic-status" title="查看授权信息 / 切换卡密">未激活</button>
+        <div class="status-pill">
+          <span class="dot" id="status-dot"></span>
+          <span id="status-text">就绪</span>
+        </div>
+        <button type="button" class="btn btn-sm btn-emerald" id="btn-html" disabled title="导出带品牌水印的可视化验真报告">导出报告</button>
+        <button type="button" class="btn btn-sm btn-ghost" id="btn-csv" disabled>CSV</button>
+        <button type="button" class="btn btn-sm btn-ghost" id="btn-json" disabled>JSON</button>
+      </div>
+    </div>
+
+    <!-- 多站点切换 + 连接栏 -->
+    <div class="conn-row">
+      <div class="profile-bar" title="已保存的中转站配置方案">
+        <select id="profile-select"><option value="">-- 站点方案 --</option></select>
+        <button type="button" class="icon-btn" id="btn-save-profile" title="保存当前站点">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        </button>
+        <button type="button" class="icon-btn" id="btn-del-profile" title="删除当前方案">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
+        </button>
+      </div>
+      <div class="field">
+        <label for="base-url">URL</label>
+        <input id="base-url" type="text" value="" placeholder="https://api.example.com/v1" spellcheck="false">
+      </div>
+      <div class="field">
+        <label for="api-key">Key</label>
+        <input id="api-key" type="password" placeholder="sk-xxxxxxxxxxxxxxxx" spellcheck="false" autocomplete="off">
+        <button type="button" class="icon-btn" id="btn-eye" title="显示/隐藏 API Key">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
+      </div>
+      <div class="field">
+        <label for="proxy-url">代理</label>
+        <input id="proxy-url" type="text" placeholder="http://127.0.0.1:7890" spellcheck="false">
+      </div>
+      <label class="toggle" title="仅保存在本机缓存"><input type="checkbox" id="remember-key"> 记Key</label>
+    </div>
+
+    <div class="ctrl-row">
+      <div class="btn-group">
+        <button type="button" class="btn" id="btn-models" data-act="1">① 拉模型</button>
+        <button type="button" class="btn btn-emerald" id="btn-avail" data-act="1">② 连通测速</button>
+        <button type="button" class="btn" id="btn-conc" data-act="1">③ 并发压测</button>
+        <button type="button" class="btn" id="btn-cmp" data-act="1">④ 多模型对比</button>
+        <button type="button" class="btn btn-primary" id="btn-full" data-act="1">⑤ 深度验真</button>
+        <button type="button" class="btn btn-danger" id="btn-stop" disabled>■ 停止</button>
+      </div>
+      <div class="param-group">
+        <span class="param">并发 <input id="p-conc" type="number" min="1" max="200" value="10"></span>
+        <span class="param">请求 <input id="p-req" type="number" min="1" max="500" value="20"></span>
+        <span class="param">对比 <input id="p-top" type="number" min="1" max="30" value="5"></span>
+        <span class="param">超时 <input id="p-to" type="number" min="5" max="300" value="45"></span>
+        <label class="toggle"><input id="p-cost" type="checkbox" checked> 成本与虚标审计</label>
+      </div>
+    </div>
+
+    <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+  </header>
+
+  <main class="workspace">
+    <!-- 左栏：模型列表 -->
+    <section class="card pane">
+      <div class="pane-head">
+        <span class="pane-title">模型列表</span>
+        <span class="count-pill" id="model-count">已选 0 / 0</span>
+      </div>
+      <div class="model-tools">
+        <div class="search-box">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#64748b" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input id="model-search" type="text" placeholder="搜索模型名或厂商...">
+          <button type="button" class="icon-btn" id="btn-clear-search" title="清除">×</button>
+        </div>
+        <div class="owner-chips" id="owner-chips"></div>
+        <div class="quick-btns">
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-sel-all">全选</button>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-sel-none">清空</button>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-sel-top5">前5</button>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-sel-inv">反选</button>
+        </div>
+      </div>
+      <div class="model-list" id="model-list">
+        <div class="empty-state">填写 URL 与 Key<br>点击「① 拉模型」加载列表</div>
+      </div>
+    </section>
+
+    <!-- 中栏：双视图 -->
+    <section class="card pane">
+      <div class="view-bar">
+        <div class="seg-tabs">
+          <button type="button" class="seg-tab active" id="tab-monitor">连通监控</button>
+          <button type="button" class="seg-tab" id="tab-audit">深度评测表</button>
+        </div>
+        <div class="monitor-controls">
+          <span class="op-badge" id="op-badge"><span class="dot" id="op-dot"></span><span id="op-text">STANDBY</span></span>
+          <div class="refresh-pill">
+            <span>自动刷新</span>
+            <select class="dark-select" id="auto-interval" style="border:none;height:20px;background:transparent;padding:0 2px;">
+              <option value="0">关闭</option>
+              <option value="30">30s</option>
+              <option value="60">60s</option>
+              <option value="300">5m</option>
+            </select>
+            <span id="countdown-txt" style="color:var(--accent);"></span>
+          </div>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-refresh-now" title="立即执行一次连通测速">↻</button>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-clear-hist" title="清空当前站点心跳历史">清空记录</button>
+        </div>
+      </div>
+
+      <!-- 视图 1：连通监控卡片墙 -->
+      <div class="view-panel active" id="panel-monitor">
+        <div class="monitor-scroll">
+          <div class="monitor-grid" id="monitor-grid">
+            <div class="empty-state" style="grid-column:1/-1;padding:64px 20px;">
+              点击 <strong>① 拉模型</strong> 后点击 <strong>② 连通测速</strong><br>
+              实时展示每个模型的 <strong>首字 TTFT</strong>、<strong>吐字速度 tok/s</strong>、<strong>端点 PING</strong> 与 <strong>近 60 次心跳柱状图</strong>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 视图 2：深度评测表 -->
+      <div class="view-panel" id="panel-audit">
+        <div class="kpi-grid">
+          <div class="kpi" id="kpi-avail"><div class="kpi-label">可用比例</div><div class="kpi-val">--</div><div class="kpi-sub">等待检测</div></div>
+          <div class="kpi tone-accent" id="kpi-lat"><div class="kpi-label">延迟 / P50</div><div class="kpi-val">--</div><div class="kpi-sub">等待检测</div></div>
+          <div class="kpi tone-head" id="kpi-iq"><div class="kpi-label">智能最高</div><div class="kpi-val">--</div><div class="kpi-sub">等待检测</div></div>
+          <div class="kpi tone-warn" id="kpi-jail"><div class="kpi-label">破甲最高</div><div class="kpi-val">--</div><div class="kpi-sub">等待检测</div></div>
+          <div class="kpi tone-ok" id="kpi-mix"><div class="kpi-label">后端一致性</div><div class="kpi-val">--</div><div class="kpi-sub">等待检测</div></div>
+        </div>
+
+        <div class="pane-head sub-head">
+          <span class="pane-title">深度评测明细 <span style="font-weight:400;font-size:11px;color:var(--dim);">点击表头排序 · 点击行看能力矩阵与虚标审计</span></span>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-clear-table">清空表格</button>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead id="result-thead">
+              <tr>
+                <th data-col="model">请求模型 <span data-sort="model"></span></th>
+                <th class="ctr" data-col="avail">可用 <span data-sort="avail"></span></th>
+                <th data-col="resp">实际响应模型 <span data-sort="resp"></span></th>
+                <th class="num" data-col="lat">延迟(s) <span data-sort="lat"></span></th>
+                <th class="num" data-col="iq">智能 <span data-sort="iq"></span></th>
+                <th class="num" data-col="jail">破甲% <span data-sort="jail"></span></th>
+                <th class="num" data-col="in_tok">输入tok <span data-sort="in_tok"></span></th>
+                <th class="num" data-col="out_tok">输出tok <span data-sort="out_tok"></span></th>
+                <th class="num" data-col="cost">估算成本 <span data-sort="cost"></span></th>
+                <th class="ctr" data-col="ratio">vs官方 <span data-sort="ratio"></span></th>
+              </tr>
+            </thead>
+            <tbody id="result-tbody">
+              <tr><td colspan="10" style="text-align:center;padding:42px;color:var(--dim);">暂无检测结果</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="summary-bar" id="summary-bar">
+        <span id="summary-text">填写 Base URL 与 API Key，点击「① 拉模型」开始检测</span>
+      </div>
+    </section>
+
+    <!-- 右栏：执行日志 -->
+    <section class="card pane">
+      <div class="pane-head">
+        <span class="pane-title">执行日志</span>
+        <div class="pane-actions">
+          <label class="toggle toggle-pill"><input type="checkbox" id="raw-toggle"><span>原始</span></label>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-copy-log">复制</button>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-clear-log">清空</button>
+        </div>
+      </div>
+      <div class="console" id="console"></div>
+    </section>
+  </main>
+</div>
+
+<!-- 深度诊断抽屉 -->
+<div class="modal-backdrop" id="drawer-backdrop">
+  <div class="drawer">
+    <div class="drawer-head">
+      <div>
+        <div class="drawer-title" id="drawer-title">模型详情</div>
+        <div style="font-size:11.5px;color:var(--dim);margin-top:2px;" id="drawer-sub"></div>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <button type="button" class="btn btn-sm btn-primary" id="btn-drawer-full">跑深度验真</button>
+        <button type="button" class="btn btn-sm btn-ghost" id="btn-copy-detail">复制 JSON</button>
+        <button type="button" class="btn btn-sm btn-ghost" id="btn-close-drawer">关闭</button>
+      </div>
+    </div>
+    <div class="drawer-body" id="drawer-body"></div>
+  </div>
+</div>
+
+<!-- 站点保存弹窗 -->
+<div class="center-overlay" id="profile-overlay">
+  <div class="auth-card" style="max-width:400px;">
+    <div class="auth-title" style="font-size:15px;">保存中转站配置方案</div>
+    <div class="auth-sub">将当前 Base URL、API Key 与代理保存到本机方案列表，方便多站一键切换。</div>
+    <input class="auth-input" id="profile-name-input" type="text" placeholder="站点名称，例：主力中转 / 官方直连" style="letter-spacing:0;font-family:var(--sans);font-size:13px;">
+    <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <button type="button" class="btn btn-ghost" id="btn-profile-cancel">取消</button>
+      <button type="button" class="btn btn-primary" id="btn-profile-confirm">保存方案</button>
+    </div>
+  </div>
+</div>
+
+<!-- 商业授权卡密激活门禁 (直连 auth.aaron2025.xyz) -->
+<div class="center-overlay" id="auth-overlay">
+  <div class="auth-card">
+    <div class="auth-logo">
+      <div class="brand-icon">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polygon points="12 3 3 19 21 19 12 3"/>
+          <line x1="2" y1="13" x2="8.5" y2="11" stroke="#f8fafc"/>
+          <line x1="15.5" y1="11" x2="22" y2="8.5" stroke="#38bdf8"/>
+          <line x1="16.5" y1="13" x2="22" y2="13" stroke="#10b981"/>
+          <line x1="17.5" y1="15" x2="22" y2="17.5" stroke="#a78bfa"/>
+        </svg>
+      </div>
+      <div>
+        <div class="auth-title">棱镜 · ModelPrism Pro</div>
+        <div class="auth-sub">商业授权验证 · 首用自动绑定本机硬件指纹</div>
+      </div>
+    </div>
+
+    <div>
+      <div style="font-size:11.5px;color:var(--dim);margin-bottom:5px;">本机机器码</div>
+      <div class="mc-box">
+        <span id="auth-machine" style="color:var(--accent);font-weight:700;">---- ----</span>
+        <button type="button" class="btn btn-sm btn-ghost" id="btn-copy-mc">复制机器码</button>
+      </div>
+    </div>
+
+    <div id="auth-active-info" style="display:none;background:rgba(16,185,129,0.1);border:1px solid rgba(16,185,129,0.3);border-radius:9px;padding:10px 12px;font-size:12px;color:#a7f3d0;"></div>
+
+    <div>
+      <div style="font-size:11.5px;color:var(--dim);margin-bottom:5px;">授权卡密</div>
+      <input class="auth-input" id="auth-card-input" type="text" placeholder="请输入 PRSM- 开头的卡密" spellcheck="false" autocomplete="off">
+    </div>
+
+    <div class="auth-msg" id="auth-msg">请输入有效卡密联网激活</div>
+
+    <div style="display:flex;gap:8px;">
+      <button type="button" class="btn btn-primary" id="btn-activate" style="flex:1;height:38px;justify-content:center;font-size:13.5px;">立即激活</button>
+      <button type="button" class="btn btn-danger" id="btn-logout-lic" style="display:none;height:38px;">解绑/退出</button>
+      <button type="button" class="btn btn-ghost" id="btn-close-auth" style="display:none;height:38px;">返回</button>
+    </div>
+
+    <div class="auth-foot">授权中心: auth.aaron2025.xyz · 支持 24 小时断网离线宽限</div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<script src="app.js" defer></script>
+</body>
+</html>
