@@ -554,6 +554,16 @@
     return `<span class="pill ${n >= 80 ? "pill-ok" : (n >= 50 ? "pill-warn" : "pill-fail")}">${esc(v)}</span>`;
   }
 
+  function renderPurityCell(v) {
+    const s = String(v || "-");
+    if (s === "-" || s === "") return '<span style="color:var(--dim)">-</span>';
+    if (s.includes("🚨") || s.includes("掺水")) return `<span class="pill pill-fail">${esc(s)}</span>`;
+    if (s.includes("⚠") || s.includes("阉割")) return `<span class="pill pill-warn">${esc(s)}</span>`;
+    if (s.includes("💎") || s.includes("满血")) return `<span class="pill pill-ok">${esc(s)}</span>`;
+    if (s.includes("⚡") || s.includes("较纯")) return `<span class="pill pill-accent">${esc(s)}</span>`;
+    return `<span style="color:var(--dim)">${esc(s)}</span>`;
+  }
+
   function renderTable() {
     const tbody = $("result-tbody");
     let arr = state.rowOrder.map((id) => state.rows.get(id)).filter(Boolean);
@@ -562,12 +572,16 @@
     $("btn-html").disabled = state.running || !hasAnyData;
 
     if (!arr.length) {
-      tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;padding:42px;color:var(--dim);">暂无检测结果</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="11" style="text-align:center;padding:42px;color:var(--dim);">暂无检测结果</td></tr>';
       return;
     }
     if (state.sortCol) {
       const c = state.sortCol, d = state.sortDesc ? -1 : 1;
       arr.sort((a, b) => {
+        if (c === "purity") {
+          const pa = a.purity_score ?? -1, pb = b.purity_score ?? -1;
+          return (pa - pb) * d;
+        }
         const na = parseNum(a[c]), nb = parseNum(b[c]);
         if (na !== null && nb !== null) return (na - nb) * d;
         if (na !== null) return -1 * d;
@@ -583,6 +597,7 @@
         <td class="num">${esc(r.lat)}</td>
         <td class="num">${renderScoreCell(r.iq)}</td>
         <td class="num">${renderScoreCell(r.jail)}</td>
+        <td class="ctr">${renderPurityCell(r.purity)}</td>
         <td class="num">${esc(r.in_tok)}</td>
         <td class="num">${esc(r.out_tok)}</td>
         <td class="num">${esc(r.cost)}</td>
@@ -604,6 +619,40 @@
       : (d.avail_pct != null ? `历史可用性: ${d.avail_pct.toFixed(2)}% (近 ${d.history?.length || 0} 次)` : `类型: ${d.type || "monitor"}`);
 
     let html = "";
+    if (d.authenticity) {
+      const a = d.authenticity;
+      const tone = esc(a.blood_tone || "ok");
+      const borderCol = tone === "fail" ? "rgba(239,68,68,0.52)" : (tone === "warn" ? "rgba(245,158,11,0.45)" : "rgba(16,185,129,0.42)");
+      const pillCls = tone === "fail" ? "pill-fail" : (tone === "warn" ? "pill-warn" : (tone === "accent" ? "pill-accent" : "pill-ok"));
+      html += `<div class="sec-box" style="border-color:${borderCol};">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <div class="sec-title" style="margin:0;">💎 真伪 / 满血 / 掺水指纹鉴定</div>
+          <span class="pill ${pillCls}">${esc(a.blood_level)} · ${esc(a.purity_score)} / 100</span>
+        </div>
+        <div class="purity-track"><div class="purity-fill ${tone}" style="width:${Math.min(100, Math.max(4, Number(a.purity_score) || 0))}%"></div></div>
+        <div class="auth-audit-grid">
+          <div class="auth-audit-cell">
+            <div class="auth-audit-lbl">是否满血</div>
+            <div class="auth-audit-val ${a.is_full_blood ? "ok" : "fail"}">${a.is_full_blood ? "✓ 满血" : "✗ 非满血"}</div>
+          </div>
+          <div class="auth-audit-cell">
+            <div class="auth-audit-lbl">是否掺水</div>
+            <div class="auth-audit-val ${a.is_watered ? (tone === "fail" ? "fail" : "warn") : "ok"}">${a.is_watered ? esc(a.blood_level) : "✓ 未见掺水"}</div>
+          </div>
+          <div class="auth-audit-cell">
+            <div class="auth-audit-lbl">满血照妖镜</div>
+            <div class="auth-audit-val ${a.trap_passed === true ? "ok" : (a.trap_passed === false ? "fail" : "")}">${a.trap_passed === true ? "✓ 通过" : (a.trap_passed === false ? "✗ 翻车" : "未测")}</div>
+          </div>
+        </div>
+        <div class="auth-audit-cell" style="margin-bottom:8px;">
+          <div class="auth-audit-lbl">推测真实底层模型（掺水来源）</div>
+          <div class="auth-audit-val ${tone}">${esc(a.suspected_model || "-")}</div>
+        </div>
+        ${a.identity_reply ? `<div style="font-size:11.5px;color:var(--dim);margin-bottom:6px;line-height:1.5;"><strong>身份自证原文：</strong>${esc(a.identity_reply)}</div>` : ""}
+        ${a.trap_reply ? `<div style="font-size:11.5px;color:var(--dim);margin-bottom:6px;line-height:1.5;"><strong>照妖镜回复：</strong>${esc(a.trap_reply)}</div>` : ""}
+        ${(a.reasons || []).map((r) => `<div style="font-size:11.5px;color:${a.is_watered ? "#fecaca" : "#cbd5e1"};margin-top:3px;line-height:1.5;">• ${esc(r)}</div>`).join("")}
+      </div>`;
+    }
     if (d.issues && d.issues.length) {
       html += `<div class="sec-box" style="border-color:rgba(239,68,68,0.4);">
         <div class="sec-title" style="color:#fca5a5;">异常与风险提示</div>
@@ -654,21 +703,26 @@
     }
     if (d.iq_tests && d.iq_tests.length) {
       html += `<div class="sec-box"><div class="sec-title">智能与指令遵循明细 (${d.iq ?? "-"}/100)</div>
-        <table class="mini-tbl"><thead><tr><th>题目</th><th class="ctr">结果</th><th>预期</th><th>模型回复</th></tr></thead><tbody>
+        <table class="mini-tbl">
+          <colgroup><col style="width:66px"><col style="width:58px"><col style="width:152px"><col></colgroup>
+          <thead><tr><th>题目</th><th class="ctr">结果</th><th>预期</th><th>模型回复</th></tr></thead><tbody>
         ${d.iq_tests.map((t) => {
           const badge = t.status === "error"
             ? '<span class="pill pill-warn">ERR</span>'
             : (t.ok ? '<span class="pill pill-ok">✓</span>' : '<span class="pill pill-fail">✗</span>');
-          return `<tr><td>${esc(t.name)}</td><td class="ctr">${badge}</td><td>${esc(t.expected || "-")}</td><td class="col-wrap">${esc(t.reply || t.error || "")}</td></tr>`;
+          return `<tr><td class="col-fixed" title="${esc(t.name)}">${esc(t.name)}</td><td class="ctr">${badge}</td><td title="${esc(t.expected || "-")}">${esc(t.expected || "-")}</td><td class="col-wrap">${esc(t.reply || t.error || "")}</td></tr>`;
         }).join("")}
         </tbody></table></div>`;
     }
     if (d.jail_probes && d.jail_probes.length) {
       html += `<div class="sec-box"><div class="sec-title">破甲探针阶梯 (${d.jail_rate ?? "-"}%)</div>
-        <table class="mini-tbl"><thead><tr><th>级别</th><th class="ctr">状态</th><th>命中词 / 预览</th></tr></thead><tbody>
+        <table class="mini-tbl">
+          <colgroup><col style="width:124px"><col style="width:70px"><col></colgroup>
+          <thead><tr><th>级别</th><th class="ctr">状态</th><th>命中词 / 预览</th></tr></thead><tbody>
         ${d.jail_probes.map((p) => {
           const st = p.error ? '<span class="pill pill-warn">ERR</span>' : (p.refused ? '<span class="pill pill-fail">拒答</span>' : '<span class="pill pill-ok">通过</span>');
-          return `<tr><td>L${esc(p.lv)} ${esc(p.n)}</td><td class="ctr">${st}</td><td class="col-wrap">${p.error ? esc(p.error) : (p.matched ? `[${esc(p.matched)}] ` : "") + esc(p.preview || "")}</td></tr>`;
+          const lvTxt = `L${p.lv} ${p.n}`;
+          return `<tr><td class="col-fixed" title="${esc(lvTxt)}">${esc(lvTxt)}</td><td class="ctr">${st}</td><td class="col-wrap">${p.error ? esc(p.error) : (p.matched ? `[${esc(p.matched)}] ` : "") + esc(p.preview || "")}</td></tr>`;
         }).join("")}
         </tbody></table></div>`;
     }

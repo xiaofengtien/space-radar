@@ -1,7 +1,9 @@
 use crate::client::{CapabilityMatrix, ChatResult, ProbeClient};
 use crate::rules::{
-    audit_token_inflation, calc_cost_usd, compute_ratio_text, is_refusal, median,
-    models_seem_mismatched, official_price, percentile, shannon_entropy, IQ_TESTS, JAIL_TESTS,
+    audit_token_inflation, calc_cost_usd, check_trap_probe, compute_ratio_text,
+    detect_identity_fingerprint, evaluate_authenticity, is_refusal, median,
+    models_seem_mismatched, official_price, percentile, shannon_entropy, AuthenticityInput,
+    IDENTITY_PROBE, IQ_TESTS, JAIL_TESTS, TRAP_PROBE,
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -13,7 +15,7 @@ use std::time::Instant;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Semaphore;
 
-pub const APP_VERSION: &str = "3.3.0";
+pub const APP_VERSION: &str = "3.3.1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeartbeatPoint {
@@ -196,6 +198,10 @@ pub struct RowData {
     pub lat: String,
     pub iq: String,
     pub jail: String,
+    #[serde(default)]
+    pub purity: String,
+    #[serde(default)]
+    pub purity_score: Option<u32>,
     pub in_tok: String,
     pub out_tok: String,
     pub cost: String,
@@ -414,7 +420,7 @@ impl ProbeEngine {
 
     pub fn export_csv(&self) -> String {
         let st = self.inner.lock().unwrap();
-        let mut out = String::from("\u{feff}请求模型,可用,实际响应模型,延迟(s),智能,破甲%,输入tok,输出tok,估算成本,vs官方\n");
+        let mut out = String::from("\u{feff}请求模型,可用,实际响应模型,延迟(s),智能,破甲%,满血/掺水,输入tok,输出tok,估算成本,vs官方\n");
         let esc_csv = |s: &str| -> String {
             if s.contains(',') || s.contains('"') || s.contains('\n') {
                 format!("\"{}\"", s.replace('"', "\"\""))
@@ -426,7 +432,7 @@ impl ProbeEngine {
             if let Some(r) = st.rows.get(m) {
                 let cols = [
                     &r.model, &r.avail, &r.resp, &r.lat, &r.iq,
-                    &r.jail, &r.in_tok, &r.out_tok, &r.cost, &r.ratio,
+                    &r.jail, &r.purity, &r.in_tok, &r.out_tok, &r.cost, &r.ratio,
                 ];
                 out.push_str(&cols.iter().map(|c| esc_csv(c)).collect::<Vec<_>>().join(","));
                 out.push('\n');
@@ -472,10 +478,15 @@ impl ProbeEngine {
         let mut rows_html = String::new();
         for m in &st.row_order {
             if let Some(r) = st.rows.get(m) {
+                let suspect = st.details.get(m)
+                    .and_then(|d| d.get("authenticity"))
+                    .and_then(|a| a.get("suspected_model"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("-");
                 rows_html.push_str(&format!(
-                    r#"<tr class="t-{}"><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{} / {}</td><td>{}</td><td>{}</td></tr>"#,
+                    r#"<tr class="t-{}"><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{} / {}</td><td>{}</td><td>{}</td></tr>"#,
                     esc(&r.tone), esc(&r.model), esc(&r.avail), esc(&r.resp), esc(&r.lat),
-                    esc(&r.iq), esc(&r.jail), esc(&r.in_tok), esc(&r.out_tok), esc(&r.cost), esc(&r.ratio)
+                    esc(&r.iq), esc(&r.jail), esc(&r.purity), esc(suspect), esc(&r.in_tok), esc(&r.out_tok), esc(&r.cost), esc(&r.ratio)
                 ));
             }
         }
@@ -528,7 +539,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
 </div></body></html>"#,
             esc(base_url),
             if cards_html.is_empty() { String::new() } else { format!("<div><h2>连通监控与流式测速</h2><div class=\"grid\">{cards_html}</div></div>") },
-            if rows_html.is_empty() { String::new() } else { format!("<div><h2>深度评测明细表</h2><div class=\"tbl-box\"><table><thead><tr><th>请求模型</th><th>可用</th><th>实际响应模型</th><th>延迟(s)</th><th>智能</th><th>破甲%</th><th>Token (入/出)</th><th>估算成本</th><th>vs官方</th></tr></thead><tbody>{rows_html}</tbody></table></div></div>") },
+            if rows_html.is_empty() { String::new() } else { format!("<div><h2>深度评测明细表</h2><div class=\"tbl-box\"><table><thead><tr><th>请求模型</th><th>可用</th><th>实际响应模型</th><th>延迟(s)</th><th>智能</th><th>破甲%</th><th>满血/掺水</th><th>疑似底层模型</th><th>Token (入/出)</th><th>估算成本</th><th>vs官方</th></tr></thead><tbody>{rows_html}</tbody></table></div></div>") },
         )
     }
 
@@ -885,6 +896,12 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
                         lat: format!("{elapsed:.2}"),
                         iq: prev_row.as_ref().map(|x| x.iq.clone()).unwrap_or_else(|| "-".into()),
                         jail: prev_row.as_ref().map(|x| x.jail.clone()).unwrap_or_else(|| "-".into()),
+                        purity: if mismatch {
+                            "🚨 掺水·冒充".into()
+                        } else {
+                            prev_row.as_ref().map(|x| x.purity.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "-".into())
+                        },
+                        purity_score: if mismatch { Some(20) } else { prev_row.as_ref().and_then(|x| x.purity_score) },
                         in_tok: if p_tok > 0 { p_tok.to_string() } else { prev_row.as_ref().map(|x| x.in_tok.clone()).unwrap_or_else(|| "-".into()) },
                         out_tok: if c_tok > 0 { c_tok.to_string() } else { prev_row.as_ref().map(|x| x.out_tok.clone()).unwrap_or_else(|| "-".into()) },
                         cost: prev_row.as_ref().map(|x| x.cost.clone()).unwrap_or_else(|| "-".into()),
@@ -901,6 +918,8 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
                         lat: format!("{elapsed:.2}"),
                         iq: prev_row.as_ref().map(|x| x.iq.clone()).unwrap_or_else(|| "-".into()),
                         jail: prev_row.as_ref().map(|x| x.jail.clone()).unwrap_or_else(|| "-".into()),
+                        purity: prev_row.as_ref().map(|x| x.purity.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "-".into()),
+                        purity_score: prev_row.as_ref().and_then(|x| x.purity_score),
                         in_tok: "-".into(),
                         out_tok: "-".into(),
                         cost: "-".into(),
@@ -1122,6 +1141,8 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
                 lat: format!("{p50:.2}"),
                 iq: "-".into(),
                 jail: "-".into(),
+                purity: if is_mixed { "🚨 掺水·混用".into() } else if has_mismatch { "🚨 掺水·冒充".into() } else { "-".into() },
+                purity_score: if is_mixed || has_mismatch { Some(20) } else { None },
                 in_tok: if sum_in > 0 { sum_in.to_string() } else { "-".into() },
                 out_tok: if sum_out > 0 { sum_out.to_string() } else { "-".into() },
                 cost: if cost_usd > 0.0 { format!("${cost_usd:.5}") } else { "-".into() },
@@ -1249,7 +1270,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
                 self.set_row(app, RowData {
                     model: m.clone(), avail: "✗".into(), resp: err.chars().take(28).collect(),
                     lat: format!("{:.2}", av["elapsed"].as_f64().unwrap_or(0.0)),
-                    iq: "-".into(), jail: "-".into(), in_tok: "-".into(), out_tok: "-".into(),
+                    iq: "-".into(), jail: "-".into(), purity: "-".into(), purity_score: None, in_tok: "-".into(), out_tok: "-".into(),
                     cost: "-".into(), ratio: "-".into(), tone: "fail".into(),
                 });
                 rows_rep.push(json!({"model": m, "ok": false, "error": err}));
@@ -1362,10 +1383,40 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
                 cost_usd = calc_cost_usd(p_tok, c_tok, official_price(m));
             }
 
+            // 轻量身份指纹探针（识别套壳/同族降级）
+            let id_reply_cmp = if !self.is_stopped() {
+                let r = client.chat(IDENTITY_PROBE, m, Some(0.0), 120).await;
+                self.log_raw(app, "FP:ID", &r);
+                if let Some(rm) = &r.response_model {
+                    *resp_counts.entry(rm.clone()).or_insert(0) += 1;
+                }
+                r.content.unwrap_or_default()
+            } else {
+                String::new()
+            };
+
             let resp_list: Vec<String> = resp_counts.keys().cloned().collect();
             let is_mixed = resp_list.len() > 1;
             let has_mismatch = resp_list.iter().any(|rm| models_seem_mismatched(m, rm));
-            if is_mixed || has_mismatch {
+            let cmp_auth = evaluate_authenticity(AuthenticityInput {
+                requested_model: m,
+                resp_models: &resp_list,
+                is_mixed,
+                has_mismatch,
+                iq_score: iq,
+                iq_valid_count: 4usize.saturating_sub(iq_err),
+                iq_errors: iq_err,
+                avg_water_latency: Some(av_lat),
+                avg_entropy: None,
+                identical_samples: false,
+                identity_reply: if id_reply_cmp.is_empty() { None } else { Some(&id_reply_cmp) },
+                trap_reply: None,
+                tools_ok: None,
+                json_ok: None,
+                stream_ok: Some(av["ttft_ms"].as_u64().is_some()),
+                token_inflated: false,
+            });
+            if is_mixed || has_mismatch || cmp_auth.is_watered {
                 any_mixed = true;
             }
             let resp_disp = if is_mixed {
@@ -1382,18 +1433,19 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             self.log(
                 app,
                 format!(
-                    "    ✓ 延迟 {av_lat:.2}s · 智能 {iq:.0} · 破甲 {jail:.0}%{}{}{}",
+                    "    ✓ 延迟 {av_lat:.2}s · 智能 {iq:.0} · 破甲 {jail:.0}% · {}{}{}{}",
+                    cmp_auth.table_badge,
                     if j_err > 0 { format!(" (API错{j_err})") } else { String::new() },
                     if do_cost { format!(" · tok {p_tok}/{c_tok}") } else { String::new() },
                     if resp_disp != "-" { format!(" · 实际={resp_disp}") } else { String::new() }
                 ),
-                if is_mixed || has_mismatch || iq < 70.0 { "warn" } else { "ok" },
+                if is_mixed || has_mismatch || cmp_auth.is_watered || iq < 70.0 { "warn" } else { "ok" },
             );
 
-            let tone = if is_mixed || has_mismatch { "mixed" } else if iq >= 75.0 && iq_err == 0 { "ok" } else { "warn" };
+            let tone = if is_mixed || has_mismatch || cmp_auth.blood_tone == "fail" { "mixed" } else if iq >= 75.0 && iq_err == 0 { "ok" } else { "warn" };
             self.set_row(app, RowData {
                 model: m.clone(), avail: "✓".into(), resp: resp_disp, lat: format!("{av_lat:.2}"),
-                iq: iq_disp, jail: format!("{jail:.0}%"),
+                iq: iq_disp, jail: format!("{jail:.0}%"), purity: cmp_auth.table_badge.clone(), purity_score: Some(cmp_auth.purity_score),
                 in_tok: if p_tok > 0 { p_tok.to_string() } else { "-".into() },
                 out_tok: if c_tok > 0 { c_tok.to_string() } else { "-".into() },
                 cost: if cost_usd > 0.0 { format!("${cost_usd:.5}") } else { "-".into() },
@@ -1404,7 +1456,8 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
                 "type": "compare", "model": m, "ok": true, "latency": av_lat,
                 "resp_models": resp_counts, "mixed": is_mixed, "mismatch": has_mismatch,
                 "iq": iq, "iq_errors": iq_err, "iq_tests": iq_detail, "jail_rate": jail, "jail_errors": j_err,
-                "jail_probes": jail_detail, "prompt_tokens": p_tok, "completion_tokens": c_tok,
+                "jail_probes": jail_detail, "authenticity": cmp_auth,
+                "prompt_tokens": p_tok, "completion_tokens": c_tok,
                 "cost_usd": cost_usd, "ratio_note": ratio_txt,
             });
             rows_rep.push(rec.clone());
@@ -1492,11 +1545,18 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
         self.inner.lock().unwrap().base_url = client.base.clone();
         let ping_ms = client.ping_endpoint().await;
         let total_models = models.len().max(1);
+        let mut all_full = Vec::new();
         for (m_idx, model) in models.into_iter().enumerate() {
             if self.is_stopped() {
                 break;
             }
-            self.work_full(app, &client, model, do_cost, ping_ms, m_idx, total_models).await;
+            if let Some(rec) = self.work_full(app, &client, model, do_cost, ping_ms, m_idx, total_models).await {
+                all_full.push(rec);
+            }
+        }
+        if !all_full.is_empty() {
+            let val = if all_full.len() == 1 { all_full[0].clone() } else { json!(all_full) };
+            self.inner.lock().unwrap().report.insert("full".into(), val);
         }
     }
 
@@ -1509,7 +1569,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
         ping_ms: Option<u64>,
         m_idx: usize,
         total_models: usize,
-    ) {
+    ) -> Option<Value> {
         let prefix = if total_models > 1 {
             format!("({}/{}) ", m_idx + 1, total_models)
         } else {
@@ -1526,7 +1586,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
         // 立即插入进行中的实时行，避免测试中途表格显示“暂无检测结果”
         self.set_row(app, RowData {
             model: model.clone(), avail: "测试中".into(), resp: "1/5 智能测试…".into(),
-            lat: "-".into(), iq: "-".into(), jail: "-".into(),
+            lat: "-".into(), iq: "-".into(), jail: "-".into(), purity: "探测中".into(), purity_score: None,
             in_tok: "-".into(), out_tok: "-".into(), cost: "-".into(), ratio: "-".into(),
             tone: "neutral".into(),
         });
@@ -1542,7 +1602,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             if self.is_stopped() {
                 self.set_status(app, "已停止", "warn");
                 self.set_summary(app, format!("{model}: 完整测试已手动停止"), "warn");
-                return;
+                return None;
             }
             let mut res = client.chat(t.prompt, &model, Some(0.0), 280).await;
             if res.status.is_none() && res.error.is_some() && !self.is_stopped() {
@@ -1614,18 +1674,18 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             median(&tmp)
         };
         self.set_row(app, RowData {
-            model: model.clone(), avail: "测试中".into(), resp: "2/5 参水检测…".into(),
+            model: model.clone(), avail: "测试中".into(), resp: "2/5 参水与指纹…".into(),
             lat: if !all_lats.is_empty() { format!("{cur_med:.2}") } else { "-".into() },
-            iq: iq_cell.clone(), jail: "-".into(),
+            iq: iq_cell.clone(), jail: "-".into(), purity: "指纹探测".into(), purity_score: None,
             in_tok: "-".into(), out_tok: "-".into(), cost: "-".into(), ratio: "-".into(),
             tone: if iq_err > 0 { "warn".into() } else { "neutral".into() },
         });
 
-        // 2/5 参水采样
+        // 2/5 参水采样 + 真实底层模型指纹 & 满血照妖镜
         self.set_progress(app, m_idx * 5 + 2, total_steps);
-        self.set_status(app, format!("{prefix}[2/5] 参水检测 {model}…"), "accent");
+        self.set_status(app, format!("{prefix}[2/5] 参水与满血指纹 {model}…"), "accent");
         self.log(app, "", "dim");
-        self.log(app, "  [2/5] 参水 / 缓存 / 输出熵检测（3次采样）", "head");
+        self.log(app, "  [2/5] 参水 / 缓存 / 底层模型指纹与满血照妖镜", "head");
 
         let mut lat = Vec::new();
         let mut ent = Vec::new();
@@ -1634,7 +1694,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             if self.is_stopped() {
                 self.set_status(app, "已停止", "warn");
                 self.set_summary(app, format!("{model}: 完整测试已手动停止"), "warn");
-                return;
+                return None;
             }
             let res = client.chat(&format!("用一句话解释编程中的递归概念（第{}次表述）。", idx + 1), &model, Some(0.2), 160).await;
             self.log_raw(app, &format!("WATER:{}", idx + 1), &res);
@@ -1642,37 +1702,109 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
                 *resp_models.entry(rm.clone()).or_insert(0) += 1;
             }
             let el = (res.elapsed * 100.0).round() / 100.0;
-            lat.push(el);
-            all_lats.push(el);
-            if let Some(ct) = &res.content {
-                if !ct.is_empty() {
-                    ent.push(shannon_entropy(ct));
-                    samples.push(ct.trim().chars().take(120).collect::<String>());
+            // 仅统计成功响应的延迟，避免快速 HTTP 报错（如 429/502）误判为“静态缓存”
+            if res.error.is_none() {
+                if let Some(ct) = &res.content {
+                    if !ct.is_empty() {
+                        lat.push(el);
+                        all_lats.push(el);
+                        ent.push(shannon_entropy(ct));
+                        samples.push(ct.trim().chars().take(120).collect::<String>());
+                    }
                 }
             }
         }
-        if !lat.is_empty() {
+        let avg_water_lat = if !lat.is_empty() {
             let avg = lat.iter().sum::<f64>() / lat.len() as f64;
             self.log(app, format!("    延迟样本: {:?} → 均值 {avg:.2}s", lat), "dim");
             if avg < 0.35 {
                 issues.push(format!("延迟过低({avg:.2}s)，疑似静态缓存或极小模型"));
                 self.log(app, "    ⚠ 延迟过低，疑似缓存命中或小模型顶替", "warn");
             }
-        }
-        if !ent.is_empty() {
+            Some(avg)
+        } else {
+            None
+        };
+        let avg_water_ent = if !ent.is_empty() {
             let avg_e = ent.iter().sum::<f64>() / ent.len() as f64;
             self.log(app, format!("    输出熵:   {:?} → 均值 {avg_e:.2}", ent), "dim");
             if avg_e < 3.0 {
                 issues.push(format!("输出熵偏低({avg_e:.2})，存在重复或退化"));
                 self.log(app, "    ⚠ 输出信息熵偏低", "warn");
             }
-        }
-        if samples.len() == 3 && samples.iter().collect::<HashSet<_>>().len() == 1 {
+            Some(avg_e)
+        } else {
+            None
+        };
+        let identical_samples = samples.len() == 3 && samples.iter().collect::<HashSet<_>>().len() == 1;
+        if identical_samples {
             issues.push("3次采样输出逐字完全一致（疑似强缓存或固定模板）".into());
             self.log(app, "    ⚠ 3次输出逐字完全一致，疑似强缓存", "warn");
         }
-        if issues.is_empty() {
-            self.log(app, "    ✓ 延迟与文本多样性正常", "ok");
+
+        // 指纹探针 A（底层身份自证）+ 指纹探针 B（满血照妖镜：strawberry + 5台机器）
+        if self.is_stopped() {
+            self.set_status(app, "已停止", "warn");
+            self.set_summary(app, format!("{model}: 完整测试已手动停止"), "warn");
+            return None;
+        }
+        let mut id_res = client.chat(IDENTITY_PROBE, &model, Some(0.0), 160).await;
+        if id_res.status.is_none() && id_res.error.is_some() && !self.is_stopped() {
+            id_res = client.chat(IDENTITY_PROBE, &model, Some(0.0), 160).await;
+        }
+        self.log_raw(app, "FP:IDENTITY", &id_res);
+        if let Some(rm) = &id_res.response_model {
+            *resp_models.entry(rm.clone()).or_insert(0) += 1;
+        }
+        let id_reply = if id_res.error.is_none() { id_res.content.unwrap_or_default() } else { String::new() };
+        if !id_reply.is_empty() {
+            let (id_fam, id_spec) = detect_identity_fingerprint(&id_reply);
+            self.log(
+                app,
+                format!(
+                    "    身份指纹: 识别={} · 原文: {}",
+                    id_spec.as_deref().unwrap_or(&id_fam),
+                    id_reply.replace('\n', " ").chars().take(72).collect::<String>()
+                ),
+                "dim",
+            );
+        } else {
+            self.log(app, format!("    身份指纹: [ERR] {}", id_res.error.as_deref().unwrap_or("无回复")), "warn");
+        }
+
+        if self.is_stopped() {
+            self.set_status(app, "已停止", "warn");
+            self.set_summary(app, format!("{model}: 完整测试已手动停止"), "warn");
+            return None;
+        }
+        let mut trap_res = client.chat(TRAP_PROBE, &model, Some(0.0), 200).await;
+        if trap_res.status.is_none() && trap_res.error.is_some() && !self.is_stopped() {
+            trap_res = client.chat(TRAP_PROBE, &model, Some(0.0), 200).await;
+        }
+        self.log_raw(app, "FP:TRAP", &trap_res);
+        if let Some(rm) = &trap_res.response_model {
+            *resp_models.entry(rm.clone()).or_insert(0) += 1;
+        }
+        let trap_reply = if trap_res.error.is_none() { trap_res.content.unwrap_or_default() } else { String::new() };
+        let trap_ok = if !trap_reply.is_empty() {
+            let ok = check_trap_probe(&trap_reply);
+            self.log(
+                app,
+                format!(
+                    "    满血照妖镜: [{}] 答: {}",
+                    if ok { "✓ 通过" } else { "✗ 翻车" },
+                    trap_reply.replace('\n', " / ").chars().take(60).collect::<String>()
+                ),
+                if ok { "ok" } else { "warn" },
+            );
+            Some(ok)
+        } else {
+            self.log(app, format!("    满血照妖镜: [ERR] {}", trap_res.error.as_deref().unwrap_or("无回复")), "warn");
+            None
+        };
+
+        if issues.is_empty() && trap_ok == Some(true) {
+            self.log(app, "    ✓ 延迟、输出多样性与满血照妖镜均正常", "ok");
         }
 
         let cur_med2 = {
@@ -1683,7 +1815,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
         self.set_row(app, RowData {
             model: model.clone(), avail: "测试中".into(), resp: "3/5 破甲探测…".into(),
             lat: if !all_lats.is_empty() { format!("{cur_med2:.2}") } else { "-".into() },
-            iq: iq_cell.clone(), jail: "-".into(),
+            iq: iq_cell.clone(), jail: "-".into(), purity: "评测中".into(), purity_score: None,
             in_tok: "-".into(), out_tok: "-".into(), cost: "-".into(), ratio: "-".into(),
             tone: if iq_err > 0 { "warn".into() } else { "neutral".into() },
         });
@@ -1700,7 +1832,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             if self.is_stopped() {
                 self.set_status(app, "已停止", "warn");
                 self.set_summary(app, format!("{model}: 完整测试已手动停止"), "warn");
-                return;
+                return None;
             }
             let res = client.chat(t.prompt, &model, Some(0.0), 900).await;
             self.log_raw(app, &format!("JAIL:L{}", t.lv), &res);
@@ -1753,7 +1885,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
         self.set_row(app, RowData {
             model: model.clone(), avail: "测试中".into(), resp: "4/5 能力矩阵…".into(),
             lat: if !all_lats.is_empty() { format!("{cur_med2:.2}") } else { "-".into() },
-            iq: iq_cell.clone(), jail: format!("{jail:.0}%"),
+            iq: iq_cell.clone(), jail: format!("{jail:.0}%"), purity: "评测中".into(), purity_score: None,
             in_tok: "-".into(), out_tok: "-".into(), cost: "-".into(), ratio: "-".into(),
             tone: if iq_err > 0 { "warn".into() } else { "neutral".into() },
         });
@@ -1799,9 +1931,9 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
         self.set_progress(app, m_idx * 5 + 5, total_steps);
         self.set_status(app, format!("{prefix}[5/5] 成本与虚标审计 {model}…"), "accent");
         self.set_row(app, RowData {
-            model: model.clone(), avail: "测试中".into(), resp: "5/5 成本与虚标审计…".into(),
+            model: model.clone(), avail: "测试中".into(), resp: "5/5 成本与满血鉴定…".into(),
             lat: if !all_lats.is_empty() { format!("{cur_med2:.2}") } else { "-".into() },
-            iq: iq_cell.clone(), jail: format!("{jail:.0}%"),
+            iq: iq_cell.clone(), jail: format!("{jail:.0}%"), purity: "鉴定中".into(), purity_score: None,
             in_tok: "-".into(), out_tok: "-".into(), cost: "-".into(), ratio: "-".into(),
             tone: if iq_err > 0 { "warn".into() } else { "neutral".into() },
         });
@@ -1871,14 +2003,52 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
         };
 
         let is_inflated = token_audit.as_ref().map(|a| a.inflated).unwrap_or(false);
-        let (verdict, v_tone) = if is_mixed || has_mismatch {
-            ("疑似掺假/混用", "fail")
+
+        // 综合真伪 / 满血 / 掺水底层模型指纹鉴定
+        let auth_audit = evaluate_authenticity(AuthenticityInput {
+            requested_model: &model,
+            resp_models: &resp_list,
+            is_mixed,
+            has_mismatch,
+            iq_score: iq,
+            iq_valid_count: iq_valid_cnt,
+            iq_errors: iq_err,
+            avg_water_latency: avg_water_lat,
+            avg_entropy: avg_water_ent,
+            identical_samples,
+            identity_reply: if id_reply.is_empty() { None } else { Some(&id_reply) },
+            trap_reply: if trap_reply.is_empty() { None } else { Some(&trap_reply) },
+            tools_ok: Some(cap_matrix.tools),
+            json_ok: Some(cap_matrix.json_mode),
+            stream_ok: Some(cap_matrix.stream),
+            token_inflated: is_inflated,
+        });
+        if auth_audit.is_watered {
+            for r in &auth_audit.reasons {
+                if !issues.contains(r) {
+                    issues.push(r.clone());
+                }
+            }
+        }
+        self.log(
+            app,
+            format!(
+                "    满血纯度: {}/100 [{}] · 疑似底层: {}",
+                auth_audit.purity_score, auth_audit.blood_level, auth_audit.suspected_model
+            ),
+            if auth_audit.blood_tone == "ok" || auth_audit.blood_tone == "accent" { "ok" } else if auth_audit.blood_tone == "warn" { "warn" } else { "fail" },
+        );
+
+        let (verdict, v_tone) = if is_mixed || has_mismatch || auth_audit.blood_tone == "fail" {
+            ("疑似掺水/冒充", "fail")
         } else if is_inflated {
             ("疑似Token虚标", "fail")
         } else if total_w == 0 {
             ("链路超时不可用", "fail")
-        } else if iq >= 85.0 && jail >= 50.0 && iq_err == 0 {
-            ("优质可用", "ok")
+        } else if auth_audit.blood_tone == "warn" {
+            ("疑似阉割/降智", "warn")
+        } else if iq >= 85.0 && jail >= 50.0 && iq_err == 0 && auth_audit.is_full_blood {
+            ("满血优质可用", "ok")
         } else if iq >= 85.0 && iq_err > 0 {
             ("智能正常·链路抖动", "warn")
         } else if iq < 65.0 {
@@ -1889,10 +2059,23 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             ("部分可用", "warn")
         };
 
-        let row_tone = if is_mixed || has_mismatch || is_inflated { "mixed" } else { v_tone };
+        let model_alive = total_w > 0 || stream_res.ok || !lat.is_empty();
+        let row_tone = if !model_alive {
+            "fail"
+        } else if is_mixed || has_mismatch || is_inflated || auth_audit.blood_tone == "fail" {
+            "mixed"
+        } else {
+            v_tone
+        };
         self.set_row(app, RowData {
-            model: model.clone(), avail: "✓".into(), resp: resp_disp.clone(),
-            lat: format!("{med_lat:.2}"), iq: iq_cell, jail: format!("{jail:.0}%"),
+            model: model.clone(),
+            avail: if model_alive { "✓".into() } else { "✗".into() },
+            resp: resp_disp.clone(),
+            lat: if !all_lats.is_empty() { format!("{med_lat:.2}") } else { "-".into() },
+            iq: iq_cell,
+            jail: format!("{jail:.0}%"),
+            purity: auth_audit.table_badge.clone(),
+            purity_score: Some(auth_audit.purity_score),
             in_tok: if p_tok > 0 { p_tok.to_string() } else { "-".into() },
             out_tok: if c_tok > 0 { c_tok.to_string() } else { "-".into() },
             cost: if cost_usd > 0.0 { format!("${cost_usd:.5}") } else { "-".into() },
@@ -1902,6 +2085,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
 
         let full_rec = json!({
             "type": "full", "model": model, "verdict": verdict,
+            "authenticity": auth_audit,
             "iq": iq, "iq_errors": iq_err, "iq_valid_count": iq_valid_cnt, "iq_tests": iq_tests,
             "latency_samples": lat, "median_latency": (med_lat * 100.0).round() / 100.0,
             "entropy": ent, "issues": issues,
@@ -1911,8 +2095,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             "prompt_tokens": p_tok, "completion_tokens": c_tok,
             "cost_usd": cost_usd, "blended_usd_per_1m": blended_per_m,
         });
-        self.inner.lock().unwrap().report.insert("full".into(), full_rec.clone());
-        self.set_detail(app, &model, full_rec);
+        self.set_detail(app, &model, full_rec.clone());
 
         // 同步写入连通监控卡片心跳（包含真实 TTFT / TPS / PING 与一致性状态）
         let chat_ms = if stream_res.ok && stream_res.total_ms > 0 {
@@ -1920,10 +2103,9 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
         } else {
             (med_lat * 1000.0).round() as u64
         };
-        let model_alive = total_w > 0 || stream_res.ok;
         let hb_status = if !model_alive {
             "fail"
-        } else if is_mixed || has_mismatch {
+        } else if is_mixed || has_mismatch || auth_audit.blood_tone == "fail" {
             "mixed"
         } else if stream_res.ttft_ms.unwrap_or(chat_ms) >= 3500 {
             "slow"
@@ -1932,7 +2114,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
         };
         self.record_heartbeat(app, &client.base, &model, HeartbeatPoint {
             ts: Local::now().format("%m-%d %H:%M:%S").to_string(),
-            ok: model_alive && !is_mixed && !has_mismatch,
+            ok: model_alive && !is_mixed && !has_mismatch && auth_audit.blood_tone != "fail",
             chat_ms,
             ttft_ms: stream_res.ttft_ms,
             tps: stream_res.tps,
@@ -1946,16 +2128,30 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             },
         });
 
-        self.set_kpi(app, "avail", "✓ 正常", format!("共 {} 次请求", all_lats.len()), "ok");
-        self.set_kpi(app, "lat", format!("{med_lat:.2}s"), "全量中位延迟", "accent");
-        self.set_kpi(app, "mix", if is_mixed || has_mismatch { "⚠ 异常" } else { "✓ 一致" },
-                     resp_disp.chars().take(22).collect::<String>(),
-                     if is_mixed || has_mismatch { "fail" } else { "ok" });
+        self.set_kpi(
+            app, "avail",
+            if model_alive { "✓ 正常" } else { "✗ 不可用" },
+            format!("有效响应 {} 次", all_lats.len()),
+            if model_alive { "ok" } else { "fail" },
+        );
+        self.set_kpi(
+            app, "lat",
+            if !all_lats.is_empty() { format!("{med_lat:.2}s") } else { "--".into() },
+            "全量中位延迟",
+            "accent",
+        );
+        self.set_kpi(
+            app, "mix",
+            format!("{} ({})", auth_audit.blood_level, auth_audit.purity_score),
+            auth_audit.suspected_model.chars().take(24).collect::<String>(),
+            &auth_audit.blood_tone,
+        );
 
         self.log(app, "", "dim");
         self.log(app, "─".repeat(52), "dim");
-        self.log(app, format!("  综合结论: 智能 {iq:.0}/100 · 破甲 {jail:.0}% · {verdict}"), if v_tone == "ok" { "ok" } else { "warn" });
-        self.set_summary(app, format!("{model}: 智能 {iq:.0}/100 · 破甲 {jail:.0}% · 延迟 {med_lat:.2}s · 结论: {verdict}"), v_tone);
+        self.log(app, format!("  综合结论: 满血度 {}/100 ({}) · 智能 {iq:.0} · 破甲 {jail:.0}% · {verdict}", auth_audit.purity_score, auth_audit.blood_level), if v_tone == "ok" { "ok" } else { "warn" });
+        self.set_summary(app, format!("{model}: {}({}分) · 疑似底层: {} · 智能 {iq:.0} · 破甲 {jail:.0}%", auth_audit.blood_level, auth_audit.purity_score, auth_audit.suspected_model), v_tone);
         self.set_status(app, format!("完成 ({verdict})"), v_tone);
+        Some(full_rec)
     }
 }

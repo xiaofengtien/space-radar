@@ -1,6 +1,6 @@
 [package]
 name = "model-prism"
-version = "3.3.0"
+version = "3.3.1"
 description = "棱镜 ModelPrism — AI API 中转站连通监控与深度审计桌面端"
 authors = ["ModelPrism"]
 edition = "2021"

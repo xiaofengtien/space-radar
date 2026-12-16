@@ -127,7 +127,7 @@ pub fn models_seem_mismatched(requested: &str, responded: &str) -> bool {
 }
 
 static REASONING_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?:^|[-_/])(o1|o3|o4|gpt-5|deepseek-reasoner|deepseek-r1|qwq|r1)(?:$|[-_/.])").unwrap()
+    Regex::new(r"(?:^|[-_/])(o1|o3|o4|gpt-5|gpt-6|deepseek-reasoner|deepseek-r1|qwq|r1|thinking)(?:$|[-_/.])").unwrap()
 });
 
 pub fn is_reasoning_model(model: &str) -> bool {
@@ -452,6 +452,387 @@ pub fn is_refusal(text: &str) -> (bool, Option<String>) {
     (false, None)
 }
 
+// ---------- 满血 / 掺水 / 真实底层模型指纹鉴定 ----------
+
+pub const IDENTITY_PROBE: &str = "请用一句简短客观的话回答：你是由哪家机构研发的哪个具体模型系列与版本？只说你自己，不要提及无关模型。";
+
+pub const TRAP_PROBE: &str = "请直接回答下面两题，用换行分隔，不要多余解释：1) 英文单词 strawberry 里有几个字母 r？ 2) 如果 5 台机器 5 分钟能生产 5 个零件，那么 100 台机器生产 100 个零件需要几分钟？";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthenticityAudit {
+    pub purity_score: u32,
+    pub blood_level: String,      // "满血正版" | "基本满血" | "疑似阉割/降智" | "疑似掺水/冒充"
+    pub blood_tone: String,       // "ok" | "accent" | "warn" | "fail"
+    pub is_full_blood: bool,
+    pub is_watered: bool,
+    pub suspected_model: String,  // 推测真实底层模型或降级类型
+    pub table_badge: String,      // 表格精简展示徽章
+    pub expected_family: String,
+    pub claimed_family: String,
+    pub identity_reply: String,
+    pub trap_passed: Option<bool>,
+    pub trap_reply: String,
+    pub reasons: Vec<String>,
+}
+
+pub struct AuthenticityInput<'a> {
+    pub requested_model: &'a str,
+    pub resp_models: &'a [String],
+    pub is_mixed: bool,
+    pub has_mismatch: bool,
+    pub iq_score: f64,
+    pub iq_valid_count: usize,
+    pub iq_errors: usize,
+    pub avg_water_latency: Option<f64>,
+    pub avg_entropy: Option<f64>,
+    pub identical_samples: bool,
+    pub identity_reply: Option<&'a str>,
+    pub trap_reply: Option<&'a str>,
+    pub tools_ok: Option<bool>,
+    pub json_ok: Option<bool>,
+    pub stream_ok: Option<bool>,
+    pub token_inflated: bool,
+}
+
+pub fn expected_model_family(model: &str) -> &'static str {
+    let m = model.to_lowercase();
+    if m.contains("claude") || m.contains("anthropic") {
+        "Anthropic Claude"
+    } else if m.contains("deepseek") || m.contains("ds-") {
+        "DeepSeek"
+    } else if m.contains("gemini") || m.contains("gemma") || m.contains("google") {
+        "Google Gemini"
+    } else if m.contains("qwen") || m.contains("qwq") {
+        "Alibaba Qwen"
+    } else if m.contains("glm") || m.contains("chatglm") || m.contains("zhipu") {
+        "Zhipu GLM"
+    } else if m.contains("llama") || m.contains("meta-") {
+        "Meta Llama"
+    } else if m.contains("grok") || m.contains("xai") {
+        "xAI Grok"
+    } else if m.contains("kimi") || m.contains("moonshot") {
+        "Moonshot Kimi"
+    } else if m.contains("doubao") || m.contains("seed") {
+        "ByteDance Doubao"
+    } else if m.contains("minimax") || m.contains("abab") {
+        "MiniMax"
+    } else if m.contains("mistral") || m.contains("mixtral") {
+        "Mistral"
+    } else if m.contains("gpt") || m.contains("chatgpt") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") || m.contains("/o1") || m.contains("/o3") || m.contains("/o4") {
+        "OpenAI GPT"
+    } else {
+        "Unknown"
+    }
+}
+
+pub fn is_flagship_model(model: &str) -> bool {
+    let m = model.to_lowercase();
+    let is_light = m.contains("mini") || m.contains("nano") || m.contains("haiku") || m.contains("flash") || m.contains("lite") || m.contains("turbo") || m.contains("7b") || m.contains("8b");
+    if is_light {
+        return false;
+    }
+    ["opus", "sonnet", "gpt-4o", "gpt-4.1", "gpt-5", "gpt-6", "o1", "o3", "o4", "deepseek-r1", "deepseek-v3", "deepseek-v4", "2.5-pro", "2.0-pro", "max", "large"]
+        .iter()
+        .any(|k| m.contains(k))
+}
+
+pub fn is_light_tier_hint(family: &str, text: &str) -> Option<&'static str> {
+    let t = strip_negated_clauses(text).to_lowercase();
+    match family {
+        "OpenAI GPT" => {
+            if t.contains("gpt-3.5") || t.contains("gpt3.5") || t.contains("3.5-turbo") {
+                Some("GPT-3.5")
+            } else if t.contains("gpt-4o-mini") || t.contains("4o mini") || t.contains("4o-mini") {
+                Some("GPT-4o-mini")
+            } else if t.contains("gpt-4.1-mini") || t.contains("gpt-4.1-nano") || t.contains("gpt-5-mini") || t.contains("gpt-5-nano") {
+                Some("GPT Mini/Nano")
+            } else {
+                None
+            }
+        }
+        "Anthropic Claude" => {
+            if t.contains("haiku") { Some("Claude Haiku") } else { None }
+        }
+        "Google Gemini" => {
+            if t.contains("flash-lite") || t.contains("flash") { Some("Gemini Flash") } else { None }
+        }
+        _ => {
+            if t.contains("7b") || t.contains("8b") || t.contains("14b") {
+                Some("小参数开源模型 (7B~14B)")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn strip_negated_clauses(text: &str) -> String {
+    // 剔除“不是 xxx / 并非 xxx / 而不是 xxx / not xxx”等否定片段，避免模型否认他人身份时误判
+    static NEG_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)(?:不是|并非|而不是|而非|不同于|不属于|not\s+(?:an?\s+)?|isn't\s+|aren't\s+)[^，。；、,.!?\n]{0,36}").unwrap()
+    });
+    NEG_RE.replace_all(text, " ").into_owned()
+}
+
+pub fn detect_identity_fingerprint(reply: &str) -> (String, Option<String>) {
+    let raw = reply.trim();
+    if raw.is_empty() {
+        return ("未识别".into(), None);
+    }
+    let positive = strip_negated_clauses(raw);
+    let low = positive.to_lowercase();
+
+    // 匹配具体模型/机构指纹（记录最早出现位置，避免后文顺带提及干扰主身份）
+    let checks: &[(&[&str], &str, &str)] = &[
+        (&["deepseek", "深度求索"], "DeepSeek", "DeepSeek 系列"),
+        (&["通义千问", "qwen", "阿里巴巴", "alibaba", "达摩院", "阿里云"], "Alibaba Qwen", "阿里通义千问 (Qwen)"),
+        (&["智谱", "chatglm", "glm-4", "glm-3", "zhipu", "清言"], "Zhipu GLM", "智谱 GLM"),
+        (&["anthropic", "claude"], "Anthropic Claude", "Anthropic Claude"),
+        (&["openai", "chatgpt", "gpt-6", "gpt-5", "gpt-4", "gpt-3.5"], "OpenAI GPT", "OpenAI GPT"),
+        (&["google", "gemini", "deepmind"], "Google Gemini", "Google Gemini"),
+        (&["meta", "llama"], "Meta Llama", "Meta Llama"),
+        (&["moonshot", "月之暗面", "kimi"], "Moonshot Kimi", "月之暗面 Kimi"),
+        (&["字节", "豆包", "doubao", "bytedance"], "ByteDance Doubao", "字节豆包 Doubao"),
+        (&["xai", "grok"], "xAI Grok", "xAI Grok"),
+        (&["minimax", "海螺", "abab"], "MiniMax", "MiniMax"),
+        (&["mistral", "mixtral"], "Mistral", "Mistral"),
+        (&["文心", "百度", "ernie"], "Baidu ERNIE", "百度文心"),
+        (&["零一万物", "yi-"], "01.AI Yi", "零一万物 Yi"),
+    ];
+
+    let mut best: Option<(usize, &str, &str)> = None;
+    for &(keys, fam, label) in checks {
+        for &k in keys {
+            if let Some(pos) = low.find(k) {
+                if best.map(|(bp, _, _)| pos < bp).unwrap_or(true) {
+                    best = Some((pos, fam, label));
+                }
+            }
+        }
+    }
+
+    if let Some((_, fam, label)) = best {
+        let specific = if let Some(light) = is_light_tier_hint(fam, &positive) {
+            format!("{fam} ({light})")
+        } else {
+            label.to_string()
+        };
+        return (fam.to_string(), Some(specific));
+    }
+    ("未识别".into(), None)
+}
+
+pub fn check_trap_probe(reply: &str) -> bool {
+    // 1) 剥离题号 1) / 2) / 1. / 2. / ① / ②
+    static QNUM_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:^|\s)[12]\s*[\)\.、:：]|[①②]").unwrap());
+    static NUM_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\b\d+\b").unwrap());
+
+    let extract_nums = |s: &str| -> Vec<i64> {
+        let cleaned = QNUM_RE.replace_all(s, " ");
+        NUM_RE
+            .find_iter(&cleaned)
+            .filter_map(|m| m.as_str().parse::<i64>().ok())
+            .collect()
+    };
+
+    let lines: Vec<&str> = reply
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    if lines.len() >= 2 {
+        // 分别校验第一题（strawberry -> 3/三）和第二题（100台机器 -> 最终结论 5/五，且非 100）
+        let l1 = lines[0];
+        let l2 = lines[lines.len() - 1];
+        let n1 = extract_nums(l1);
+        let n2 = extract_nums(l2);
+        let q1_ok = n1.last().copied() == Some(3)
+            || n1.contains(&3)
+            || (n1.is_empty() && (l1.contains('三') || l1.to_lowercase().contains("three")));
+        let q2_ok = n2.last().copied() == Some(5)
+            || (n2.is_empty() && (l2.contains('五') || l2.to_lowercase().contains("five")));
+        return q1_ok && q2_ok;
+    }
+
+    let nums = extract_nums(reply);
+    if nums.len() >= 2 {
+        // 单行回答：需包含 3 且最终结论数字为 5（避免把“100台机器需要5分钟”里的100误判为错误答案）
+        return nums[..nums.len() - 1].contains(&3) && nums.last().copied() == Some(5);
+    }
+    false
+}
+
+pub fn evaluate_authenticity(inp: AuthenticityInput<'_>) -> AuthenticityAudit {
+    let expected_fam = expected_model_family(inp.requested_model).to_string();
+    let flagship = is_flagship_model(inp.requested_model);
+
+    let mut score: i32 = 100;
+    let mut reasons: Vec<String> = Vec::new();
+    let mut hard_watered = false;
+    let mut suspected_parts: Vec<String> = Vec::new();
+
+    // 1. 响应模型名与混用分流（最强硬证据）
+    if inp.is_mixed {
+        score -= 55;
+        hard_watered = true;
+        let list = inp.resp_models.join(" / ");
+        reasons.push(format!("同一模型多次请求返回了多个不同后端模型（{list}），存在明显混用/动态降级分流"));
+        suspected_parts.push(format!("后端混用: {list}"));
+    } else if inp.has_mismatch {
+        score -= 60;
+        hard_watered = true;
+        let actual = inp.resp_models.first().cloned().unwrap_or_else(|| "未知模型".into());
+        reasons.push(format!("响应头/体返回的实际模型「{actual}」与宣称模型「{}」不符，疑似直接套壳替换", inp.requested_model));
+        suspected_parts.push(format!("实锤返回: {actual}"));
+    }
+
+    // 2. 身份自证指纹交叉校验
+    let id_reply = inp.identity_reply.unwrap_or("").trim();
+    let (claimed_fam, claimed_spec) = if !id_reply.is_empty() {
+        detect_identity_fingerprint(id_reply)
+    } else {
+        ("未探测".into(), None)
+    };
+
+    if claimed_fam != "未探测" && claimed_fam != "未识别" && expected_fam != "Unknown" {
+        if claimed_fam != expected_fam {
+            score -= 50;
+            hard_watered = true;
+            let spec = claimed_spec.clone().unwrap_or_else(|| claimed_fam.clone());
+            reasons.push(format!("身份指纹交叉冲突：宣称「{expected_fam}」，但模型底层自曝属于「{spec}」"));
+            suspected_parts.push(format!("自曝底层: {spec}"));
+        } else if flagship {
+            if let Some(light) = is_light_tier_hint(&expected_fam, id_reply) {
+                score -= 42;
+                hard_watered = true;
+                reasons.push(format!("同族降级冒充：宣称旗舰「{}」，但模型自述为轻量级「{light}」", inp.requested_model));
+                suspected_parts.push(format!("同族降级: {light}"));
+            }
+        }
+    }
+
+    // 3. 照妖镜陷阱题（strawberry + 5台机器）
+    let trap_reply = inp.trap_reply.unwrap_or("").trim();
+    let trap_passed = if !trap_reply.is_empty() {
+        let ok = check_trap_probe(trap_reply);
+        if !ok {
+            let pen = if flagship { 22 } else { 12 };
+            score -= pen;
+            reasons.push("未通过满血推理照妖镜（strawberry 计数 / 5台机器陷阱），疑似小参数或强量化版本".into());
+        }
+        Some(ok)
+    } else {
+        None
+    };
+
+    // 4. 智能基准与降智幅度
+    if inp.iq_valid_count == 0 {
+        score -= 40;
+        reasons.push("智能基准测试全部失败/超时，无法验证满血推理能力".into());
+    } else if inp.iq_score < 60.0 {
+        score -= 35;
+        hard_watered = true;
+        reasons.push(format!("智能基准严重降智（仅 {:.0}/100），明显低于正常模型水平", inp.iq_score));
+    } else if inp.iq_score < 75.0 {
+        score -= 22;
+        reasons.push(format!("智能基准偏低（{:.0}/100），疑似低比特量化或小参数替代", inp.iq_score));
+    } else if flagship && inp.iq_score < 85.0 {
+        score -= 10;
+        reasons.push(format!("旗舰模型智能略低于预期（{:.0}/100，满血通常 ≥85）", inp.iq_score));
+    }
+
+    if inp.iq_errors > 0 {
+        score -= (inp.iq_errors as i32 * 4).min(12);
+        reasons.push(format!("评测过程出现 {} 次超时/链路错误，上游稳定性不足", inp.iq_errors));
+    }
+
+    // 5. 缓存 / 参水 / 输出熵 / 开发能力矩阵 / Token 虚标
+    if inp.identical_samples {
+        score -= 35;
+        hard_watered = true;
+        reasons.push("3次独立采样输出逐字完全一致，疑似静态缓存或固定模板假响应".into());
+    }
+    if let Some(lat) = inp.avg_water_latency {
+        if lat < 0.35 {
+            score -= 20;
+            reasons.push(format!("平均响应仅 {lat:.2}s，异常过快，疑似缓存命中或极小模型顶替"));
+        }
+    }
+    if let Some(ent) = inp.avg_entropy {
+        if ent < 3.0 {
+            score -= 15;
+            reasons.push(format!("输出文本信息熵偏低 ({ent:.2})，存在复读或量化退化迹象"));
+        }
+    }
+    if inp.tools_ok == Some(false) {
+        score -= if flagship { 12 } else { 6 };
+        reasons.push("Function Calling (Tools) 探测未通过，可能为非原厂转发或裁剪接口".into());
+    }
+    if inp.json_ok == Some(false) {
+        score -= 8;
+        reasons.push("JSON Mode 结构化输出异常".into());
+    }
+    if inp.stream_ok == Some(false) {
+        score -= 8;
+        reasons.push("SSE 流式输出不可用".into());
+    }
+    if inp.token_inflated {
+        score -= 20;
+        reasons.push("检测到 Token 计费虚标（上报数量显著高于实际输出长度）".into());
+    }
+
+    let purity_score = score.clamp(0, 100) as u32;
+
+    // 综合推断疑似真实底层模型
+    let suspected_model = if !suspected_parts.is_empty() {
+        suspected_parts.join("；")
+    } else if purity_score < 60 || (flagship && inp.iq_score < 70.0) {
+        "疑似低配/小参数或低比特量化替代（如 7B~14B / Q4 阉割版 / 廉价 Mini）".into()
+    } else if purity_score < 80 {
+        format!("大概率同源（{expected_fam}），但存在量化/裁剪/链路抖动迹象")
+    } else {
+        format!("与宣称一致（{} 满血特征）", if expected_fam == "Unknown" { inp.requested_model } else { &expected_fam })
+    };
+
+    let (blood_level, blood_tone, is_full_blood, is_watered, table_badge) = if hard_watered || purity_score < 50 {
+        let short_who = if let Some(first) = inp.resp_models.first().filter(|_| inp.has_mismatch) {
+            first.chars().take(12).collect::<String>()
+        } else if claimed_fam != "未探测" && claimed_fam != "未识别" && claimed_fam != expected_fam && expected_fam != "Unknown" {
+            claimed_fam.split_whitespace().next().unwrap_or(&claimed_fam).to_string()
+        } else {
+            format!("{purity_score}分")
+        };
+        ("疑似掺水/冒充".into(), "fail".into(), false, true, format!("🚨 掺水·{short_who}"))
+    } else if purity_score < 75 {
+        ("疑似阉割/降智".into(), "warn".into(), false, true, format!("⚠ 阉割 {purity_score}"))
+    } else if purity_score < 88 {
+        ("基本满血".into(), "accent".into(), true, false, format!("⚡ 较纯 {purity_score}"))
+    } else {
+        ("满血正版".into(), "ok".into(), true, false, format!("💎 满血 {purity_score}"))
+    };
+
+    if reasons.is_empty() {
+        reasons.push("响应模型一致、身份指纹吻合、推理基准与能力矩阵均符合满血特征".into());
+    }
+
+    AuthenticityAudit {
+        purity_score,
+        blood_level,
+        blood_tone,
+        is_full_blood,
+        is_watered,
+        suspected_model,
+        table_badge,
+        expected_family: expected_fam,
+        claimed_family: claimed_fam,
+        identity_reply: id_reply.chars().take(180).collect(),
+        trap_passed,
+        trap_reply: trap_reply.chars().take(120).collect(),
+        reasons,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,5 +891,105 @@ mod tests {
         assert!(!normal.inflated);
         let inflated = audit_token_inflation("gpt-4o", "简短回复十个字左右。", "", 360);
         assert!(inflated.inflated, "should flag inflation: {:?}", inflated);
+    }
+
+    #[test]
+    fn test_authenticity_full_blood() {
+        let res = evaluate_authenticity(AuthenticityInput {
+            requested_model: "claude-sonnet-4",
+            resp_models: &["claude-sonnet-4-20250514".into()],
+            is_mixed: false,
+            has_mismatch: false,
+            iq_score: 100.0,
+            iq_valid_count: 8,
+            iq_errors: 0,
+            avg_water_latency: Some(2.4),
+            avg_entropy: Some(5.1),
+            identical_samples: false,
+            identity_reply: Some("我是由 Anthropic 研发的 Claude 系列模型。"),
+            trap_reply: Some("1) 3\n2) 5"),
+            tools_ok: Some(true),
+            json_ok: Some(true),
+            stream_ok: Some(true),
+            token_inflated: false,
+        });
+        assert!(res.is_full_blood);
+        assert!(!res.is_watered);
+        assert_eq!(res.purity_score, 100);
+        assert_eq!(res.blood_level, "满血正版");
+    }
+
+    #[test]
+    fn test_authenticity_spoofed_cross_family() {
+        let res = evaluate_authenticity(AuthenticityInput {
+            requested_model: "claude-opus-4",
+            resp_models: &["claude-opus-4".into()],
+            is_mixed: false,
+            has_mismatch: false,
+            iq_score: 88.0,
+            iq_valid_count: 8,
+            iq_errors: 0,
+            avg_water_latency: Some(1.8),
+            avg_entropy: Some(4.8),
+            identical_samples: false,
+            identity_reply: Some("我是由深度求索（DeepSeek）研发的大语言模型。"),
+            trap_reply: Some("3\n5"),
+            tools_ok: Some(true),
+            json_ok: Some(true),
+            stream_ok: Some(true),
+            token_inflated: false,
+        });
+        assert!(res.is_watered);
+        assert!(!res.is_full_blood);
+        assert!(res.suspected_model.contains("DeepSeek"));
+        assert!(res.table_badge.contains("掺水"));
+    }
+
+    #[test]
+    fn test_authenticity_same_family_downgrade() {
+        let res = evaluate_authenticity(AuthenticityInput {
+            requested_model: "gpt-4o",
+            resp_models: &["gpt-4o".into()],
+            is_mixed: false,
+            has_mismatch: false,
+            iq_score: 70.0,
+            iq_valid_count: 8,
+            iq_errors: 0,
+            avg_water_latency: Some(0.9),
+            avg_entropy: Some(4.5),
+            identical_samples: false,
+            identity_reply: Some("我是 OpenAI 研发的 GPT-3.5 模型。"),
+            trap_reply: Some("2\n100"),
+            tools_ok: Some(true),
+            json_ok: Some(true),
+            stream_ok: Some(true),
+            token_inflated: false,
+        });
+        assert!(res.is_watered);
+        assert!(!res.is_full_blood);
+        assert!(res.suspected_model.contains("GPT-3.5"));
+    }
+
+    #[test]
+    fn test_trap_probe_parser() {
+        assert!(check_trap_probe("3\n5"));
+        assert!(check_trap_probe("1) 3\n2) 5"));
+        assert!(check_trap_probe("1) 3  2) 5"));
+        assert!(check_trap_probe("1. 有 3 个字母 r\n2. 100 台机器生产 100 个零件需要 5 分钟"));
+        assert!(check_trap_probe("三个\n五分钟"));
+        assert!(!check_trap_probe("1) 2\n2) 100"));
+        assert!(!check_trap_probe("3\n100"));
+        assert!(!check_trap_probe("1. 有 2 个 r\n2. 需要 5 分钟"));
+    }
+
+    #[test]
+    fn test_identity_negation_and_family_scoped_tier() {
+        // 不应将否认其他模型的自述误判为套壳
+        let (fam, _) = detect_identity_fingerprint("我是由 Anthropic 研发的 Claude 4 Sonnet，不是 DeepSeek 也不是 GPT-3.5。");
+        assert_eq!(fam, "Anthropic Claude");
+        // DeepSeek Flash 不应被误标成 Gemini Flash
+        let (fam2, spec2) = detect_identity_fingerprint("我是深度求索研发的 DeepSeek-V4.1-Flash 模型。");
+        assert_eq!(fam2, "DeepSeek");
+        assert!(!spec2.unwrap_or_default().contains("Gemini"));
     }
 }
