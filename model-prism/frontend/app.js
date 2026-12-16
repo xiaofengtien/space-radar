@@ -547,6 +547,19 @@
     return String(v).startsWith("⚠") ? `<span class="pill pill-fail">${esc(v)}</span>` : esc(v);
   }
 
+  function renderMultCell(v) {
+    const s = String(v || "-");
+    if (s === "-" || s === "" || s === "无对照价") return `<span style="color:var(--dim)">${esc(s || "-")}</span>`;
+    if (s.includes("🚨") || s.includes("⚠") || s.includes("阴阳") || s.includes("加倍") || s.includes("虚标")) {
+      return `<span class="pill pill-fail">${esc(s)}</span>`;
+    }
+    if (s.includes("优惠")) return `<span class="pill pill-ok">${esc(s)}</span>`;
+    if (s.includes("原价") || s.includes("微差") || s.startsWith("实 ") || s.startsWith("标 ") || s.startsWith("按次") || s.startsWith("Tok ")) {
+      return `<span class="pill pill-accent">${esc(s)}</span>`;
+    }
+    return esc(s);
+  }
+
   function renderScoreCell(v) {
     if (v === "-" || v === "") return '<span style="color:var(--dim)">-</span>';
     const n = parseNum(v);
@@ -622,7 +635,7 @@
         <td class="num">${esc(r.in_tok)}</td>
         <td class="num">${esc(r.out_tok)}</td>
         <td class="num">${esc(r.cost)}</td>
-        <td class="ctr">${renderWarnOrPlain(r.ratio)}</td>
+        <td class="ctr">${renderMultCell(r.ratio)}</td>
       </tr>
     `).join("");
   }
@@ -733,7 +746,61 @@
         ${(cap.details || []).map((line) => `<div style="font-size:11.5px;color:var(--text-sub);margin-top:3px;">· ${esc(line)}</div>`).join("")}
       </div>`;
     }
-    if (d.token_audit) {
+    if (d.billing_audit) {
+      const ba = d.billing_audit;
+      const bTone = esc(ba.tone || "accent");
+      const bBorder = ba.yin_yang_detected || ba.overcharged || ba.token_inflated
+        ? "rgba(239,68,68,0.52)"
+        : (bTone === "ok" ? "rgba(16,185,129,0.42)" : "var(--border)");
+      const bPill = bTone === "fail" ? "pill-fail" : (bTone === "ok" ? "pill-ok" : (bTone === "warn" ? "pill-warn" : "pill-accent"));
+      const actualTxt = ba.actual_cost_usd != null
+        ? `$${Number(ba.actual_cost_usd).toFixed(6)} (${esc(ba.actual_source)})`
+        : (ba.shared_key_warning ? "差额异常(疑似共用Key)" : "未开放Key余额查询");
+      const rp = ba.relay_pricing;
+      const listedTxt = rp
+        ? (rp.quota_type === 1
+            ? `按次 $${(Number(rp.per_call_usd || 0) * Number(rp.group_ratio || 1)).toFixed(4)}/次`
+            : `模型 ${Number(rp.model_ratio || 0)}× · 补全 ${Number(rp.completion_ratio || 1)}× · 分组 ${Number(rp.group_ratio || 1)}×`)
+        : "未公开 /api/pricing";
+      const multParts = [];
+      if (ba.vs_listed_mult != null) multParts.push(`实扣÷标价 ${ba.vs_listed_mult}×`);
+      if (ba.vs_official_mult != null) multParts.push(`${ba.actual_cost_usd != null ? "实扣" : "标价"}÷官方 ${ba.vs_official_mult}×`);
+      if (!multParts.length && ba.actual_blended_per_m != null) multParts.push(`实扣均价 $${ba.actual_blended_per_m}/M`);
+      const multTxt = multParts.length ? multParts.join(" · ") : "无官方对照价";
+      const tokTxt = ba.token_ratio > 0
+        ? `${ba.token_ratio}× (${ba.token_inflated ? "⚠ 疑似虚标" : "正常"})`
+        : `${ba.prompt_tokens}入 / ${ba.completion_tokens}出`;
+      const q = ba.key_quota_after;
+      const quotaLine = q
+        ? `<div style="font-size:11.5px;color:#7dd3fc;margin:4px 0 6px;font-family:var(--mono);">当前 Key 额度 (${esc(q.source)}${q.group ? ` · 分组 ${esc(q.group)}` : ""})：已用 $${Number(q.used_usd).toFixed(4)} · ${q.unlimited ? "无限额度" : (q.remaining_usd != null ? `剩余 $${Number(q.remaining_usd).toFixed(4)}` : "剩余未知")}</div>`
+        : "";
+      html += `<div class="sec-box" style="border-color:${bBorder};">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <div class="sec-title" style="margin:0;">💰 真实扣费与倍率审计</div>
+          <span class="pill ${bPill}">${esc(ba.mult_badge)}</span>
+        </div>
+        <div class="auth-audit-grid-2">
+          <div class="auth-audit-cell">
+            <div class="auth-audit-lbl">实测单次扣费</div>
+            <div class="auth-audit-val ${ba.actual_cost_usd != null ? "accent" : ""}">${actualTxt}</div>
+          </div>
+          <div class="auth-audit-cell">
+            <div class="auth-audit-lbl">站方公开倍率表</div>
+            <div class="auth-audit-val">${esc(listedTxt)}</div>
+          </div>
+          <div class="auth-audit-cell">
+            <div class="auth-audit-lbl">价格倍率（是否暗加倍率）</div>
+            <div class="auth-audit-val ${ba.yin_yang_detected || ba.overcharged ? "fail" : (bTone === "ok" ? "ok" : "accent")}">${esc(multTxt)}</div>
+          </div>
+          <div class="auth-audit-cell">
+            <div class="auth-audit-lbl">Token 用量倍率（防多报）</div>
+            <div class="auth-audit-val ${ba.token_inflated ? "fail" : "ok"}">${esc(tokTxt)}</div>
+          </div>
+        </div>
+        ${quotaLine}
+        ${(ba.summary_lines || []).map((line) => `<div style="font-size:11.5px;color:${line.startsWith("🚨") || line.startsWith("⚠") ? "#fecaca" : "var(--text-sub)"};margin-top:3px;line-height:1.5;">• ${esc(line)}</div>`).join("")}
+      </div>`;
+    } else if (d.token_audit) {
       const ta = d.token_audit;
       html += `<div class="sec-box" style="${ta.inflated ? "border-color:rgba(239,68,68,0.5);" : ""}">
         <div class="sec-title" style="${ta.inflated ? "color:#fca5a5;" : ""}">Token 虚标计费审计</div>

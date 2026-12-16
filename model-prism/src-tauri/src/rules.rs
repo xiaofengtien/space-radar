@@ -18,6 +18,8 @@ static OFFICIAL_PRICES: Lazy<Vec<(&'static str, Price)>> = Lazy::new(|| {
         ("gpt-4.1", Price { input: 2.00, output: 8.00 }),
         ("gpt-5-nano", Price { input: 0.05, output: 0.40 }),
         ("gpt-5-mini", Price { input: 0.25, output: 2.00 }),
+        ("gpt-5.4", Price { input: 2.50, output: 15.00 }),
+        ("gpt-5.2", Price { input: 1.75, output: 14.00 }),
         ("gpt-5", Price { input: 1.25, output: 10.00 }),
         ("o1-mini", Price { input: 1.10, output: 4.40 }),
         ("o1-pro", Price { input: 150.00, output: 600.00 }),
@@ -25,8 +27,10 @@ static OFFICIAL_PRICES: Lazy<Vec<(&'static str, Price)>> = Lazy::new(|| {
         ("o3-mini", Price { input: 1.10, output: 4.40 }),
         ("o3", Price { input: 2.00, output: 8.00 }),
         ("o4-mini", Price { input: 1.10, output: 4.40 }),
+        ("claude-opus-4-6", Price { input: 5.00, output: 25.00 }),
         ("claude-opus-4-5", Price { input: 5.00, output: 25.00 }),
         ("claude-opus-4", Price { input: 15.00, output: 75.00 }),
+        ("claude-sonnet-4-6", Price { input: 3.00, output: 15.00 }),
         ("claude-sonnet-4-5", Price { input: 3.00, output: 15.00 }),
         ("claude-sonnet-4", Price { input: 3.00, output: 15.00 }),
         ("claude-haiku-4-5", Price { input: 1.00, output: 5.00 }),
@@ -34,17 +38,25 @@ static OFFICIAL_PRICES: Lazy<Vec<(&'static str, Price)>> = Lazy::new(|| {
         ("claude-3-5-sonnet", Price { input: 3.00, output: 15.00 }),
         ("claude-3-5-haiku", Price { input: 0.80, output: 4.00 }),
         ("gemini-2.5-pro", Price { input: 1.25, output: 10.00 }),
+        ("gemini-2.5-flash-lite", Price { input: 0.10, output: 0.40 }),
         ("gemini-2.5-flash", Price { input: 0.30, output: 2.50 }),
         ("gemini-2.0-flash", Price { input: 0.10, output: 0.40 }),
         ("deepseek-reasoner", Price { input: 0.55, output: 2.19 }),
         ("deepseek-r1", Price { input: 0.55, output: 2.19 }),
         ("deepseek-chat", Price { input: 0.27, output: 1.10 }),
+        ("deepseek-v3.2", Price { input: 0.27, output: 1.10 }),
+        ("deepseek-v3.1", Price { input: 0.27, output: 1.10 }),
         ("deepseek-v3", Price { input: 0.27, output: 1.10 }),
+        ("glm-4.5", Price { input: 0.60, output: 2.20 }),
         ("glm-4-plus", Price { input: 7.00, output: 7.00 }),
         ("glm-4-air", Price { input: 0.14, output: 0.14 }),
+        ("qwen3-max", Price { input: 1.60, output: 6.40 }),
         ("qwen-max", Price { input: 2.40, output: 9.60 }),
+        ("qwen3-plus", Price { input: 0.40, output: 1.20 }),
         ("qwen-plus", Price { input: 0.40, output: 1.20 }),
         ("qwen-turbo", Price { input: 0.05, output: 0.20 }),
+        ("kimi-k2", Price { input: 0.60, output: 2.50 }),
+        ("grok-3", Price { input: 3.00, output: 15.00 }),
         ("moonshot-v1-8k", Price { input: 1.70, output: 1.70 }),
     ];
     // 按 key 长度降序，保证 gpt-4o-mini 永远优先于 gpt-4o
@@ -72,12 +84,14 @@ pub fn official_price(model: &str) -> Option<Price> {
     }
     let m_dash = m.replace('.', "-");
     for &(k, price) in OFFICIAL_PRICES.iter() {
-        if m == k || m_dash == k {
+        let k_dash = k.replace('.', "-");
+        if m == k || m_dash == k_dash {
             return Some(price);
         }
     }
     for &(k, price) in OFFICIAL_PRICES.iter() {
-        if boundary_contains(&m, k) || boundary_contains(&m_dash, k) {
+        let k_dash = k.replace('.', "-");
+        if boundary_contains(&m, k) || boundary_contains(&m_dash, &k_dash) {
             return Some(price);
         }
     }
@@ -259,6 +273,257 @@ pub fn audit_token_inflation(model: &str, text: &str, reasoning: &str, reported_
         ratio,
         inflated,
         note,
+    }
+}
+
+// ---------- 真实扣费、站方倍率表与阴阳倍率审计 ----------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RelayModelPricing {
+    pub model_name: String,
+    pub quota_type: u8,         // 0 = 按量计费, 1 = 按次计费
+    pub model_ratio: f64,       // One-API/New-API 模型倍率（1.0 = $2/1M 输入）
+    pub completion_ratio: f64,  // 补全倍率（输出/输入比）
+    pub group_ratio: f64,       // 默认分组倍率
+    pub per_call_usd: f64,      // 按次计费单价 (USD/次)
+    pub input_per_m_usd: f64,   // 折算输入单价 ($/1M tok)
+    pub output_per_m_usd: f64,  // 折算输出单价 ($/1M tok)
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KeyQuotaSnapshot {
+    pub used_usd: f64,
+    pub limit_usd: Option<f64>,
+    pub remaining_usd: Option<f64>,
+    pub unlimited: bool,
+    pub group: Option<String>,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BillingAudit {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub actual_cost_usd: Option<f64>,      // 实测真实扣费（余额差或 usage.cost）
+    pub actual_source: String,             // "余额前后差" | "接口 usage.cost" | "未获取到"
+    pub listed_cost_usd: Option<f64>,      // 站方 /api/pricing 标称单次费用
+    pub official_cost_usd: Option<f64>,    // 官方公开价单次折算
+    pub official_ref_model: String,        // 官方对标模型名（直接匹配或识别出的底层模型）
+    pub actual_blended_per_m: Option<f64>, // 实扣折合 $/1M tok
+    pub vs_official_mult: Option<f64>,     // 实扣 ÷ 官方价（或标价 ÷ 官方价）
+    pub vs_listed_mult: Option<f64>,       // 实扣 ÷ 站方标价（抓阴阳倍率！）
+    pub token_ratio: f64,                  // 上报输出 tok ÷ 估算 tok
+    pub token_inflated: bool,
+    pub yin_yang_detected: bool,           // 标称倍率与实际扣费显著不符 (>=1.35×)
+    pub overcharged: bool,                 // 实扣显著高于官方价 (>=1.25×)
+    pub shared_key_warning: bool,          // 余额差异常大（可能测试期间有其他程序共用该 Key）
+    pub relay_pricing: Option<RelayModelPricing>,
+    pub key_quota_after: Option<KeyQuotaSnapshot>,
+    pub cost_cell: String,                 // 表格「单次成本」展示值
+    pub mult_badge: String,                // 表格「倍率审计」徽章
+    pub tone: String,                      // "ok" | "accent" | "warn" | "fail"
+    pub summary_lines: Vec<String>,
+}
+
+pub fn evaluate_billing_audit(
+    requested_model: &str,
+    fallback_ref_model: Option<&str>,
+    p_tok: u64,
+    c_tok: u64,
+    actual_cost_usd: Option<f64>,
+    actual_source: &str,
+    relay_pricing: Option<RelayModelPricing>,
+    key_quota_after: Option<KeyQuotaSnapshot>,
+    token_audit: Option<&TokenAudit>,
+) -> BillingAudit {
+    // 1. 官方参考价（先直接匹配请求模型，匹配不到时尝试用已识别出的底层模型如 DeepSeek-V3 作为参考对照）
+    let (official_price_opt, official_ref_model) = if let Some(p) = official_price(requested_model) {
+        (Some(p), requested_model.to_string())
+    } else if let Some(fb) = fallback_ref_model.and_then(|name| official_price(name).map(|p| (p, name))) {
+        (Some(fb.0), format!("{} (底层参考)", fb.1))
+    } else {
+        (None, String::new())
+    };
+    let official_cost_usd = official_price_opt
+        .map(|p| calc_cost_usd(p_tok, c_tok, Some(p)))
+        .filter(|&v| v > 0.0);
+
+    // 2. 站方公开价目表 (/api/pricing) 折算单次费用
+    let listed_cost_usd = relay_pricing.as_ref().and_then(|rp| {
+        let c = if rp.quota_type == 1 {
+            rp.per_call_usd * rp.group_ratio
+        } else {
+            (p_tok as f64 / 1_000_000.0) * rp.input_per_m_usd
+                + (c_tok as f64 / 1_000_000.0) * rp.output_per_m_usd
+        };
+        if c > 0.0 { Some(c) } else { None }
+    });
+
+    // 3. 过滤共享 Key 并发噪声（动态上限：至少 $0.50，高价模型如 o1-pro 按参考价 25× 放宽）
+    let max_plausible = official_cost_usd
+        .or(listed_cost_usd)
+        .map(|ref_c| (ref_c * 25.0).max(0.50))
+        .unwrap_or(0.50);
+    let shared_key_warning = actual_cost_usd.map(|c| c.is_finite() && c > max_plausible).unwrap_or(false);
+    let clean_actual = actual_cost_usd.filter(|&c| c.is_finite() && c > 1e-9 && c <= max_plausible);
+
+    let total_tok = p_tok + c_tok;
+    let actual_blended_per_m = clean_actual.and_then(|c| {
+        if total_tok > 0 {
+            Some(((c / (total_tok as f64 / 1_000_000.0)) * 100.0).round() / 100.0)
+        } else {
+            None
+        }
+    });
+
+    // 4. 计算关键倍率：实扣/官方、标价/官方、实扣/标价（阴阳倍率）
+    let vs_listed_mult = match (clean_actual, listed_cost_usd) {
+        (Some(act), Some(lst)) if lst > 1e-8 => Some(((act / lst) * 100.0).round() / 100.0),
+        _ => None,
+    };
+    let vs_official_mult = match (clean_actual, listed_cost_usd, official_cost_usd) {
+        (Some(act), _, Some(off)) if off > 1e-8 => Some(((act / off) * 100.0).round() / 100.0),
+        (None, Some(lst), Some(off)) if off > 1e-8 => Some(((lst / off) * 100.0).round() / 100.0),
+        _ => None,
+    };
+
+    let token_ratio = token_audit.map(|t| t.ratio).unwrap_or(0.0);
+    let token_inflated = token_audit.map(|t| t.inflated).unwrap_or(false);
+    // 防微小金额取整误报：实扣与标价/官方价绝对差需达到有效门槛（$0.0002 / $0.00015）才判阴阳倍率或实扣加倍
+    let yin_yang_detected = match (clean_actual, listed_cost_usd, vs_listed_mult) {
+        (Some(act), Some(lst), Some(m)) => m >= 1.35 && (act - lst) >= 0.0002,
+        _ => false,
+    };
+    let overcharged = match (clean_actual, official_cost_usd, vs_official_mult) {
+        (Some(act), Some(off), Some(m)) => m >= 1.25 && (act - off) >= 0.00015,
+        (None, Some(_), Some(m)) => m >= 1.25,
+        _ => false,
+    };
+
+    // 5. 生成表格「单次成本」与「倍率审计」紧凑徽章
+    let cost_cell = if let Some(act) = clean_actual {
+        format!("实 ${act:.5}")
+    } else if let Some(lst) = listed_cost_usd {
+        format!("标 ${lst:.5}")
+    } else if let Some(off) = official_cost_usd {
+        format!("官 ${off:.5}")
+    } else {
+        "-".into()
+    };
+
+    let (mult_badge, tone) = if yin_yang_detected {
+        let m = vs_listed_mult.unwrap_or(1.0);
+        (format!("🚨 阴阳 {m:.2}×"), "fail".into())
+    } else if token_inflated {
+        (format!("⚠ 虚标 {token_ratio:.1}×"), "fail".into())
+    } else if let Some(m) = vs_official_mult {
+        let prefix = if clean_actual.is_some() { "" } else { "标 " };
+        if overcharged {
+            (format!("⚠ {prefix}{m:.2}× 加倍"), "fail".into())
+        } else if m >= 1.25 {
+            (format!("{prefix}{m:.2}× (微差)"), "accent".into())
+        } else if m <= 0.85 {
+            (format!("{prefix}{m:.2}× 优惠"), "ok".into())
+        } else {
+            (format!("{prefix}{m:.2}× 原价"), "accent".into())
+        }
+    } else if let Some(rp) = &relay_pricing {
+        if rp.quota_type == 1 {
+            (format!("按次 ${:.4}", rp.per_call_usd * rp.group_ratio), "accent".into())
+        } else if let Some(bm) = actual_blended_per_m {
+            (format!("实 ${bm:.2}/M"), "accent".into())
+        } else {
+            (format!("标 {:.2}×", rp.model_ratio * rp.group_ratio), "accent".into())
+        }
+    } else if let Some(bm) = actual_blended_per_m {
+        (format!("实 ${bm:.2}/M"), "accent".into())
+    } else if token_ratio > 0.0 {
+        (format!("Tok {token_ratio:.1}×"), "ok".into())
+    } else {
+        ("无对照价".into(), "accent".into())
+    };
+
+    // 6. 详细审计说明行
+    let mut summary_lines: Vec<String> = Vec::new();
+    if let Some(act) = clean_actual {
+        let per_m = actual_blended_per_m.map(|v| format!("，折合 ${v:.2}/1M tok")).unwrap_or_default();
+        summary_lines.push(format!("真实实扣：${act:.6}（来源：{actual_source}{per_m}）"));
+    } else if shared_key_warning {
+        summary_lines.push(format!(
+            "⚠ 余额差额异常偏大（${:.4}），疑似测试期间有其他程序共用同一 API Key，已跳过倍率判定",
+            actual_cost_usd.unwrap_or(0.0)
+        ));
+    } else {
+        summary_lines.push("实测扣费：中转站未开放 Key 余额查询或本轮未产生可观测余额变化".into());
+    }
+
+    if let Some(rp) = &relay_pricing {
+        if rp.quota_type == 1 {
+            summary_lines.push(format!(
+                "站方公开价目（{}）：按次计费 ${:.4}/次（分组倍率 {:.2}×）",
+                rp.source, rp.per_call_usd, rp.group_ratio
+            ));
+        } else {
+            summary_lines.push(format!(
+                "站方公开价目（{}）：模型倍率 {:.3}× · 补全倍率 {:.2}× · 分组 {:.2}× → 折算 ${:.2}入 / ${:.2}出 (per 1M)",
+                rp.source, rp.model_ratio, rp.completion_ratio, rp.group_ratio, rp.input_per_m_usd, rp.output_per_m_usd
+            ));
+        }
+    }
+    if let (Some(off), Some(p)) = (official_cost_usd, official_price_opt) {
+        summary_lines.push(format!(
+            "官方参考价（{official_ref_model}）：单次 ${off:.6}（${:.2}入 / ${:.2}出 per 1M）",
+            p.input, p.output
+        ));
+    }
+    if let Some(m) = vs_listed_mult {
+        if yin_yang_detected {
+            summary_lines.push(format!(
+                "🚨 检出阴阳倍率：实扣金额是站方公开标价的 {m:.2}×，存在暗中加价或隐藏分组加倍！"
+            ));
+        } else {
+            summary_lines.push(format!("✓ 实扣与站方标价吻合（实扣 ÷ 标价 = {m:.2}×）"));
+        }
+    }
+    if let Some(m) = vs_official_mult {
+        let kind = if clean_actual.is_some() { "实扣" } else { "站方标价" };
+        if overcharged {
+            summary_lines.push(format!("⚠ {kind}高于官方参考价 {m:.2}×，存在明显加倍溢价"));
+        } else if m >= 1.25 {
+            summary_lines.push(format!("ℹ 单次金额极小，受最小计费精度取整影响（{kind} ÷ 官方 = {m:.2}×），不计为加倍溢价"));
+        } else if m <= 0.85 {
+            summary_lines.push(format!("✓ {kind}约为官方参考价的 {m:.2}×（低于官方直连价）"));
+        } else {
+            summary_lines.push(format!("✓ {kind}与官方参考价基本一致（{m:.2}×）"));
+        }
+    }
+    if let Some(ta) = token_audit {
+        summary_lines.push(format!("Token 用量倍率：{}", ta.note));
+    }
+
+    BillingAudit {
+        prompt_tokens: p_tok,
+        completion_tokens: c_tok,
+        actual_cost_usd: clean_actual,
+        actual_source: if clean_actual.is_some() { actual_source.to_string() } else { "未获取到".into() },
+        listed_cost_usd,
+        official_cost_usd,
+        official_ref_model,
+        actual_blended_per_m,
+        vs_official_mult,
+        vs_listed_mult,
+        token_ratio,
+        token_inflated,
+        yin_yang_detected,
+        overcharged,
+        shared_key_warning,
+        relay_pricing,
+        key_quota_after,
+        cost_cell,
+        mult_badge,
+        tone,
+        summary_lines,
     }
 }
 
@@ -1290,6 +1555,10 @@ mod tests {
         assert!(official_price("proto1-chat").is_none());
         assert_eq!(official_price("claude-opus-4-5").unwrap().input, 5.00);
         assert_eq!(official_price("claude-opus-4").unwrap().input, 15.00);
+        assert_eq!(official_price("claude-opus-4.6").unwrap().input, 5.00);
+        assert_eq!(official_price("gpt-5-4").unwrap().input, 2.50);
+        assert_eq!(official_price("gpt-5.4").unwrap().input, 2.50);
+        assert_eq!(official_price("deepseek-v3-2").unwrap().input, 0.27);
     }
 
     #[test]
@@ -1529,5 +1798,61 @@ mod tests {
         );
         assert!(upper_amp.svg_sanitized.contains("xmlns="));
         assert!(upper_amp.svg_sanitized.contains("Pelican &amp; Bike &amp; Sun"), "got {}", upper_amp.svg_sanitized);
+    }
+
+    #[test]
+    fn test_billing_audit_multiplier_and_yinyang() {
+        // 站方标价 gpt-4o (model_ratio=1.25, comp=4.0 => $2.5/$10)，但实扣为 2.4x => 检出阴阳倍率
+        let rp = RelayModelPricing {
+            model_name: "gpt-4o".into(),
+            quota_type: 0,
+            model_ratio: 1.25,
+            completion_ratio: 4.0,
+            group_ratio: 1.0,
+            per_call_usd: 0.0,
+            input_per_m_usd: 2.5,
+            output_per_m_usd: 10.0,
+            source: "/api/pricing".into(),
+        };
+        // 50 in + 500 out at official gpt-4o = $0.000125 + $0.005000 = $0.005125
+        let yy = evaluate_billing_audit(
+            "gpt-4o", None, 50, 500, Some(0.0123), "余额前后差", Some(rp), None, None,
+        );
+        assert!(yy.yin_yang_detected);
+        assert!(yy.mult_badge.contains("阴阳"), "got {}", yy.mult_badge);
+        assert!(yy.cost_cell.starts_with("实 $"));
+
+        // 自定义别名无官方价，但有实扣 => 显示每百万实价，不再只显示无对照价
+        let alias = evaluate_billing_audit(
+            "custom-alias-x", None, 50, 450, Some(0.0015), "余额前后差", None, None, None,
+        );
+        assert_eq!(alias.mult_badge, "实 $3.00/M");
+        assert!(alias.cost_cell.starts_with("实 $"));
+
+        // 超便宜模型极微小取整抖动 ($0.00008 vs $0.00015) 不应误报阴阳倍率
+        let tiny_rp = RelayModelPricing {
+            model_name: "gemini-2.0-flash".into(),
+            quota_type: 0,
+            model_ratio: 0.05,
+            completion_ratio: 4.0,
+            group_ratio: 1.0,
+            per_call_usd: 0.0,
+            input_per_m_usd: 0.10,
+            output_per_m_usd: 0.40,
+            source: "/api/pricing".into(),
+        };
+        let tiny = evaluate_billing_audit(
+            "gemini-2.0-flash", None, 50, 180, Some(0.00014), "余额前后差", Some(tiny_rp), None, None,
+        );
+        assert!(!tiny.yin_yang_detected, "tiny rounding tick must not false-positive yin-yang");
+        assert!(!tiny.overcharged);
+        assert!(tiny.mult_badge.contains("微差"), "got {}", tiny.mult_badge);
+
+        // 高价旗舰模型 (o1-pro 单次 $0.45) 不应被误判为共享 Key 噪声
+        let o1p = evaluate_billing_audit(
+            "o1-pro", None, 200, 700, Some(0.45), "余额前后差", None, None, None,
+        );
+        assert!(!o1p.shared_key_warning);
+        assert!(o1p.actual_cost_usd.is_some());
     }
 }

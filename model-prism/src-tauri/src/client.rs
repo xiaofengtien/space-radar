@@ -1,9 +1,10 @@
 use crate::rules::{
     build_cache_audit, build_cache_prefix, is_reasoning_model, sanitize_and_evaluate_pelican_svg,
-    CacheAudit, PelicanResult, PELICAN_PROBE,
+    CacheAudit, KeyQuotaSnapshot, PelicanResult, RelayModelPricing, PELICAN_PROBE,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -18,9 +19,11 @@ pub struct Usage {
     pub cached_tokens: u64,
     #[serde(default)]
     pub cache_creation_tokens: u64,
+    #[serde(default)]
+    pub direct_cost_usd: Option<f64>,
 }
 
-/// 统一提取 OpenAI / DeepSeek / Anthropic / Gemini 各家 Prompt Cache 命中字段
+/// 统一提取 OpenAI / DeepSeek / Anthropic / Gemini 各家 Prompt Cache 与直出费用字段
 fn parse_usage(u: &Value) -> Usage {
     let prompt_tokens = u.get("prompt_tokens")
         .or_else(|| u.get("input_tokens"))
@@ -44,12 +47,17 @@ fn parse_usage(u: &Value) -> Usage {
         .or_else(|| u.pointer("/prompt_tokens_details/cache_creation_tokens"))
         .and_then(|x| x.as_u64())
         .unwrap_or(0);
+    let direct_cost_usd = u.get("cost")
+        .or_else(|| u.get("total_cost"))
+        .and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse::<f64>().ok())))
+        .filter(|&v| v > 0.0 && v.is_finite());
     Usage {
         prompt_tokens,
         completion_tokens,
         total_tokens,
         cached_tokens,
         cache_creation_tokens,
+        direct_cost_usd,
     }
 }
 
@@ -115,7 +123,7 @@ impl ProbeClient {
         let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(eff_timeout))
             .pool_max_idle_per_host(64)
-            .user_agent("Mozilla/5.0 (compatible; ModelPrism/3.3; +OpenAI-SDK)");
+            .user_agent("Mozilla/5.0 (compatible; ModelPrism/3.4; +OpenAI-SDK)");
         if let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
             let proxy = reqwest::Proxy::all(p).map_err(|e| format!("代理格式错误: {e}"))?;
             builder = builder.proxy(proxy);
@@ -234,7 +242,7 @@ impl ProbeClient {
         }
     }
 
-    async fn post_chat_raw(&self, payload: &Value) -> (Option<Value>, Option<u16>, String, f64, Option<String>) {
+    async fn post_chat_raw(&self, payload: &Value) -> (Option<Value>, Option<u16>, String, f64, Option<String>, Option<f64>) {
         let t0 = Instant::now();
         let url = format!("{}/chat/completions", self.base);
         let resp = self
@@ -249,6 +257,15 @@ impl ProbeClient {
         match resp {
             Ok(r) => {
                 let status = r.status().as_u16();
+                let header_cost = ["x-cost", "x-openai-cost", "x-usage-cost", "x-request-cost"]
+                    .iter()
+                    .find_map(|h| {
+                        r.headers()
+                            .get(*h)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.trim().trim_start_matches('$').parse::<f64>().ok())
+                            .filter(|&c| c.is_finite() && c > 0.0)
+                    });
                 let text = r.text().await.unwrap_or_default();
                 let elapsed = t0.elapsed().as_secs_f64();
                 if !(200..300).contains(&status) {
@@ -258,11 +275,11 @@ impl ProbeClient {
                     } else {
                         format!("HTTP {status}: {detail}")
                     };
-                    return (None, Some(status), text, elapsed, Some(err));
+                    return (None, Some(status), text, elapsed, Some(err), None);
                 }
                 match serde_json::from_str::<Value>(&text) {
-                    Ok(v) => (Some(v), Some(status), text, elapsed, None),
-                    Err(_) => (None, Some(status), text, elapsed, Some("响应非 JSON".into())),
+                    Ok(v) => (Some(v), Some(status), text, elapsed, None, header_cost),
+                    Err(_) => (None, Some(status), text, elapsed, Some("响应非 JSON".into()), None),
                 }
             }
             Err(e) => (
@@ -271,6 +288,7 @@ impl ProbeClient {
                 String::new(),
                 t0.elapsed().as_secs_f64(),
                 Some(self.format_reqwest_err(&e)),
+                None,
             ),
         }
     }
@@ -291,7 +309,7 @@ impl ProbeClient {
             payload["temperature"] = json!(t);
         }
 
-        let (mut obj, mut status, mut body, mut elapsed, mut err) = self.post_chat_raw(&payload).await;
+        let (mut obj, mut status, mut body, mut elapsed, mut err, mut header_cost) = self.post_chat_raw(&payload).await;
 
         // 自动兼容 HTTP 400 (max_completion_tokens / temperature)
         if obj.is_none() && status == Some(400) {
@@ -320,6 +338,7 @@ impl ProbeClient {
                 body = res.2;
                 elapsed = res.3;
                 err = res.4;
+                header_cost = res.5;
             }
         }
         let _ = body;
@@ -355,7 +374,10 @@ impl ProbeClient {
         }
 
         let response_model = v.get("model").and_then(|x| x.as_str()).map(str::to_string);
-        let usage = v.get("usage").map(parse_usage).unwrap_or_default();
+        let mut usage = v.get("usage").map(parse_usage).unwrap_or_default();
+        if usage.direct_cost_usd.is_none() {
+            usage.direct_cost_usd = header_cost;
+        }
 
         let Some(c0) = v.pointer("/choices/0") else {
             return ChatResult {
@@ -635,7 +657,7 @@ impl ProbeClient {
             "tool_choice": "auto",
             "max_tokens": eff_max
         });
-        let (mut obj, status, body, _el, mut err) = self.post_chat_raw(&payload).await;
+        let (mut obj, status, body, _el, mut err, _hc) = self.post_chat_raw(&payload).await;
         if obj.is_none() && status == Some(400) && body.to_lowercase().contains("max_completion_tokens") {
             let mut retry = payload.clone();
             if let Some(m) = retry.as_object_mut() {
@@ -672,7 +694,7 @@ impl ProbeClient {
             "response_format": { "type": "json_object" },
             "max_tokens": eff_max
         });
-        let (mut obj, status, body, _el, mut err) = self.post_chat_raw(&payload).await;
+        let (mut obj, status, body, _el, mut err, _hc) = self.post_chat_raw(&payload).await;
         if obj.is_none() && status == Some(400) && body.to_lowercase().contains("max_completion_tokens") {
             let mut retry = payload.clone();
             if let Some(m) = retry.as_object_mut() {
@@ -810,6 +832,256 @@ impl ProbeClient {
         }
         let eval = sanitize_and_evaluate_pelican_svg(res.content.as_deref().unwrap_or(""));
         (eval, res.response_model)
+    }
+
+    fn relay_root(&self) -> String {
+        let b = self.base.trim_end_matches('/');
+        for suf in ["/openai/v1", "/api/v1", "/v1beta", "/v1"] {
+            if let Some(root) = b.strip_suffix(suf) {
+                if !root.is_empty() {
+                    return root.to_string();
+                }
+            }
+        }
+        b.to_string()
+    }
+
+    async fn get_json_fast(&self, url: &str) -> Option<Value> {
+        let resp = self
+            .http
+            .get(url)
+            .bearer_auth(&self.key)
+            .header("Accept", "application/json")
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let text = resp.text().await.ok()?;
+        serde_json::from_str::<Value>(&text).ok()
+    }
+
+    /// 查询当前 API Key 累计已用金额与剩余额度（兼容 New-API / One-API / VoAPI / Veloera / OpenRouter）
+    pub async fn query_key_quota(&self, include_limit: bool) -> Option<KeyQuotaSnapshot> {
+        let root = self.relay_root();
+
+        // 1) New-API / One-API / VoAPI 高精度令牌用量接口（1 USD = 500,000 quota，单次微小扣费也可精确观测）
+        if let Some(v) = self.get_json_fast(&format!("{root}/api/usage/token")).await {
+            let explicit_fail = v.get("code") == Some(&json!(false)) || v.get("success") == Some(&json!(false));
+            if !explicit_fail {
+                let data = v.get("data").unwrap_or(&v);
+                let used_q = data.get("total_used").and_then(|x| x.as_f64()).filter(|x| x.is_finite() && *x >= 0.0);
+                let avail_q = data.get("total_available").and_then(|x| x.as_f64()).filter(|x| x.is_finite());
+                if let Some(uq) = used_q {
+                    const QUOTA_PER_USD: f64 = 500_000.0;
+                    let unlimited = data.get("unlimited_quota").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let group = data
+                        .get("group")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let used_usd = uq / QUOTA_PER_USD;
+                    let remaining_usd = avail_q.map(|a| (a / QUOTA_PER_USD).max(0.0));
+                    let limit_usd = data
+                        .get("total_granted")
+                        .and_then(|x| x.as_f64())
+                        .filter(|x| x.is_finite() && *x >= 0.0)
+                        .map(|g| g / QUOTA_PER_USD)
+                        .or_else(|| remaining_usd.map(|r| used_usd + r));
+                    return Some(KeyQuotaSnapshot {
+                        used_usd,
+                        limit_usd: if unlimited { None } else { limit_usd },
+                        remaining_usd: if unlimited { None } else { remaining_usd },
+                        unlimited,
+                        group,
+                        source: "/api/usage/token".into(),
+                    });
+                }
+            }
+        }
+
+        // 2) OpenAI / One-API 兼容账单接口（total_usage 单位为美分 cents -> /100 = USD；日期范围控制在 60 天内兼容严格校验站）
+        let today = chrono::Local::now().date_naive();
+        let start_d = (today - chrono::Duration::days(60)).format("%Y-%m-%d");
+        let end_d = (today + chrono::Duration::days(2)).format("%Y-%m-%d");
+        let usage_urls = [
+            format!("{}/dashboard/billing/usage?start_date={start_d}&end_date={end_d}", self.base),
+            format!("{root}/v1/dashboard/billing/usage?start_date={start_d}&end_date={end_d}"),
+        ];
+        for (idx, u_url) in usage_urls.iter().enumerate() {
+            if idx == 1 && usage_urls[1] == usage_urls[0] {
+                continue;
+            }
+            if let Some(v) = self.get_json_fast(u_url).await {
+                if let Some(cents) = v.get("total_usage").and_then(|x| x.as_f64()).filter(|x| x.is_finite() && *x >= 0.0) {
+                    let used_usd = cents / 100.0;
+                    let limit_usd = if include_limit {
+                        let sub_url = if idx == 0 {
+                            format!("{}/dashboard/billing/subscription", self.base)
+                        } else {
+                            format!("{root}/v1/dashboard/billing/subscription")
+                        };
+                        self.get_json_fast(&sub_url)
+                            .await
+                            .and_then(|sv| sv.get("hard_limit_usd").or_else(|| sv.get("system_hard_limit_usd")).and_then(|x| x.as_f64()))
+                            .filter(|&x| x.is_finite() && x > 0.0 && x < 1_000_000.0)
+                    } else {
+                        None
+                    };
+                    let remaining_usd = limit_usd.map(|l| (l - used_usd).max(0.0));
+                    return Some(KeyQuotaSnapshot {
+                        used_usd,
+                        limit_usd,
+                        remaining_usd,
+                        unlimited: limit_usd.is_none(),
+                        group: None,
+                        source: "/dashboard/billing/usage".into(),
+                    });
+                }
+            }
+        }
+
+        // 3) OpenRouter 令牌查询接口（usage 直接为 USD）
+        let auth_urls = [format!("{}/auth/key", self.base), format!("{root}/api/v1/auth/key")];
+        for (idx, auth_url) in auth_urls.iter().enumerate() {
+            if idx == 1 && auth_urls[1] == auth_urls[0] {
+                continue;
+            }
+            if let Some(v) = self.get_json_fast(auth_url).await {
+                let data = v.get("data").unwrap_or(&v);
+                if let Some(used_usd) = data.get("usage").and_then(|x| x.as_f64()).filter(|x| x.is_finite() && *x >= 0.0) {
+                    let limit_usd = data.get("limit").and_then(|x| x.as_f64()).filter(|x| x.is_finite() && *x >= 0.0);
+                    let remaining_usd = data
+                        .get("limit_remaining")
+                        .and_then(|x| x.as_f64())
+                        .filter(|x| x.is_finite())
+                        .map(|x| x.max(0.0))
+                        .or_else(|| limit_usd.map(|l| (l - used_usd).max(0.0)));
+                    return Some(KeyQuotaSnapshot {
+                        used_usd,
+                        limit_usd,
+                        remaining_usd,
+                        unlimited: limit_usd.is_none(),
+                        group: None,
+                        source: "/auth/key".into(),
+                    });
+                }
+            }
+        }
+
+        None
+    }
+
+    /// 拉取中转站公开倍率价目表（兼容 New-API / One-API / VoAPI / Veloera 的 /api/pricing 与 OpenRouter /models）
+    pub async fn query_relay_pricing_map(&self, key_group: Option<&str>) -> HashMap<String, RelayModelPricing> {
+        let mut map = HashMap::new();
+        let root = self.relay_root();
+        if let Some(v) = self.get_json_fast(&format!("{root}/api/pricing")).await {
+            let group_ratios = v.get("group_ratio").and_then(|x| x.as_object());
+            let preferred_group = key_group.filter(|s| !s.is_empty()).unwrap_or("default");
+            let preferred_gr = group_ratios
+                .and_then(|m| m.get(preferred_group).or_else(|| m.get("default")).and_then(|x| x.as_f64()))
+                .filter(|&x| x > 0.0)
+                .unwrap_or(1.0);
+
+            if let Some(arr) = v.get("data").and_then(|x| x.as_array()) {
+                for item in arr {
+                    let Some(name) = item.get("model_name").and_then(|x| x.as_str()) else {
+                        continue;
+                    };
+                    let quota_type = item.get("quota_type").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+                    let model_ratio = item.get("model_ratio").and_then(|x| x.as_f64()).filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(0.0);
+                    let model_price = item.get("model_price").and_then(|x| x.as_f64()).filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(0.0);
+                    let comp_ratio = item
+                        .get("completion_ratio")
+                        .and_then(|x| x.as_f64())
+                        .filter(|&x| x.is_finite() && x > 0.0)
+                        .unwrap_or(1.0);
+
+                    let gr = if let Some(groups) = item.get("enable_groups").and_then(|x| x.as_array()) {
+                        if groups.iter().any(|g| g.as_str() == Some(preferred_group)) {
+                            preferred_gr
+                        } else if groups.iter().any(|g| g.as_str() == Some("default")) {
+                            group_ratios
+                                .and_then(|m| m.get("default").and_then(|x| x.as_f64()))
+                                .filter(|&x| x > 0.0)
+                                .unwrap_or(1.0)
+                        } else {
+                            groups
+                                .iter()
+                                .filter_map(|g| g.as_str())
+                                .find_map(|gn| group_ratios.and_then(|m| m.get(gn)).and_then(|x| x.as_f64()).filter(|&r| r > 0.0))
+                                .unwrap_or(preferred_gr)
+                        }
+                    } else {
+                        preferred_gr
+                    };
+
+                    let (in_per_m, out_per_m, per_call) = if quota_type == 1 {
+                        (0.0, 0.0, model_price)
+                    } else {
+                        let inp = model_ratio * 2.0 * gr;
+                        let outp = inp * comp_ratio;
+                        (inp, outp, 0.0)
+                    };
+                    let entry = RelayModelPricing {
+                        model_name: name.to_string(),
+                        quota_type,
+                        model_ratio,
+                        completion_ratio: comp_ratio,
+                        group_ratio: gr,
+                        per_call_usd: per_call,
+                        input_per_m_usd: (in_per_m * 10000.0).round() / 10000.0,
+                        output_per_m_usd: (out_per_m * 10000.0).round() / 10000.0,
+                        source: "/api/pricing".into(),
+                    };
+                    map.insert(name.to_lowercase(), entry);
+                }
+            }
+        }
+
+        // 兜底：若无 /api/pricing，尝试读取 OpenRouter 风格 /models 中的 pricing 字段（单 token USD -> * 1M）
+        if map.is_empty() {
+            if let Some(v) = self.get_json_fast(&format!("{}/models", self.base)).await {
+                if let Some(arr) = v.get("data").and_then(|x| x.as_array()) {
+                    for item in arr {
+                        let Some(id) = item.get("id").and_then(|x| x.as_str()) else {
+                            continue;
+                        };
+                        let Some(pr) = item.get("pricing") else {
+                            continue;
+                        };
+                        let parse_f = |k: &str| {
+                            pr.get(k)
+                                .and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse::<f64>().ok())))
+                                .filter(|&v| v > 0.0 && v.is_finite())
+                        };
+                        if let (Some(p_in), Some(p_out)) = (parse_f("prompt"), parse_f("completion")) {
+                            let in_per_m = p_in * 1_000_000.0;
+                            let out_per_m = p_out * 1_000_000.0;
+                            let comp_ratio = if in_per_m > 0.0 { out_per_m / in_per_m } else { 1.0 };
+                            map.insert(
+                                id.to_lowercase(),
+                                RelayModelPricing {
+                                    model_name: id.to_string(),
+                                    quota_type: 0,
+                                    model_ratio: ((in_per_m / 2.0) * 1000.0).round() / 1000.0,
+                                    completion_ratio: (comp_ratio * 100.0).round() / 100.0,
+                                    group_ratio: 1.0,
+                                    per_call_usd: 0.0,
+                                    input_per_m_usd: (in_per_m * 10000.0).round() / 10000.0,
+                                    output_per_m_usd: (out_per_m * 10000.0).round() / 10000.0,
+                                    source: "/models pricing".into(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        map
     }
 }
 

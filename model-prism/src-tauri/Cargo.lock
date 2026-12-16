@@ -2097,7 +2097,7 @@ dependencies = [
 
 [[package]]
 name = "model-prism"
-version = "3.3.5"
+version = "3.4.0"
 dependencies = [
  "chrono",
  "once_cell",

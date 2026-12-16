@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>棱镜 · ModelPrism v3.3 Pro</title>
+<title>棱镜 · ModelPrism v3.4 Pro</title>
 <style>
   :root {
     --bg: #070b14;
@@ -354,6 +354,7 @@
   .pill-fail { background: var(--fail-bg); color: #fca5a5; }
   .cap-strip { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
   .auth-audit-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 8px 0; }
+  .auth-audit-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 8px 0; }
   .auth-audit-cell { background: var(--input); border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; min-width: 0; }
   .auth-audit-lbl { font-size: 10.5px; color: var(--dim); margin-bottom: 4px; }
   .auth-audit-val { font-size: 12.5px; font-weight: 700; color: var(--text); word-break: break-word; }
@@ -484,7 +485,7 @@
         </div>
         <h1>棱镜</h1>
         <span class="brand-en">ModelPrism</span>
-        <span class="badge-ver">v3.3 Pro</span>
+        <span class="badge-ver">v3.4 Pro</span>
       </div>
       <div class="top-actions">
         <button type="button" class="lic-pill" id="btn-lic-status" title="查看授权信息 / 切换卡密">未激活</button>
@@ -541,7 +542,7 @@
         <span class="param">请求 <input id="p-req" type="number" min="1" max="500" value="20"></span>
         <span class="param">对比 <input id="p-top" type="number" min="1" max="30" value="5"></span>
         <span class="param">超时 <input id="p-to" type="number" min="5" max="300" value="45"></span>
-        <label class="toggle"><input id="p-cost" type="checkbox" checked> 成本与虚标审计</label>
+        <label class="toggle"><input id="p-cost" type="checkbox" checked> 扣费与倍率审计</label>
       </div>
     </div>
 
@@ -621,7 +622,7 @@
         </div>
 
         <div class="pane-head sub-head">
-          <span class="pane-title">深度评测明细 <span style="font-weight:400;font-size:11px;color:var(--dim);">点击表头排序 · 点击行看满血鉴定、缓存命中、鹈鹕SVG与虚标审计</span></span>
+          <span class="pane-title">深度评测明细 <span style="font-weight:400;font-size:11px;color:var(--dim);">点击表头排序 · 点击行看满血鉴定、真实扣费与倍率审计、缓存命中、鹈鹕SVG</span></span>
           <button type="button" class="btn btn-sm btn-ghost" id="btn-clear-table">清空表格</button>
         </div>
 
@@ -640,8 +641,8 @@
                 <th class="ctr" data-col="pelican">鹈鹕SVG <span data-sort="pelican"></span></th>
                 <th class="num" data-col="in_tok">输入tok <span data-sort="in_tok"></span></th>
                 <th class="num" data-col="out_tok">输出tok <span data-sort="out_tok"></span></th>
-                <th class="num" data-col="cost">估算成本 <span data-sort="cost"></span></th>
-                <th class="ctr" data-col="ratio">vs官方 <span data-sort="ratio"></span></th>
+                <th class="num" data-col="cost" title="优先显示实测真实扣费，次选站方标价或官方折算">单次成本 <span data-sort="cost"></span></th>
+                <th class="ctr" data-col="ratio" title="实扣 vs 标价(阴阳倍率) / 实扣 vs 官方 / Token 虚标倍率">倍率审计 <span data-sort="ratio"></span></th>
               </tr>
             </thead>
             <tbody id="result-tbody">

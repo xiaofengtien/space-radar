@@ -1,9 +1,10 @@
 use crate::client::{CapabilityMatrix, ChatResult, ProbeClient};
 use crate::rules::{
     audit_token_inflation, calc_cost_usd, check_trap_probe, compute_ratio_text,
-    detect_identity_fingerprint, evaluate_authenticity, is_refusal, median,
-    models_seem_mismatched, official_price, percentile, shannon_entropy, AuthenticityInput,
-    IDENTITY_PROBE, IQ_TESTS, JAIL_TESTS, TRAP_PROBE,
+    detect_identity_fingerprint, evaluate_authenticity, evaluate_billing_audit, is_refusal,
+    median, models_seem_mismatched, normalize_model_name, official_price, percentile,
+    shannon_entropy, AuthenticityInput, RelayModelPricing, IDENTITY_PROBE, IQ_TESTS, JAIL_TESTS,
+    TRAP_PROBE,
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,19 @@ use std::time::Instant;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Semaphore;
 
-pub const APP_VERSION: &str = "3.3.5";
+pub const APP_VERSION: &str = "3.4.0";
+
+fn lookup_relay_pricing(map: &HashMap<String, RelayModelPricing>, model: &str) -> Option<RelayModelPricing> {
+    if map.is_empty() {
+        return None;
+    }
+    let low = model.trim().to_lowercase();
+    if let Some(p) = map.get(&low) {
+        return Some(p.clone());
+    }
+    let norm = normalize_model_name(&low);
+    map.get(&norm).cloned()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeartbeatPoint {
@@ -428,7 +441,7 @@ impl ProbeEngine {
 
     pub fn export_csv(&self) -> String {
         let st = self.inner.lock().unwrap();
-        let mut out = String::from("\u{feff}请求模型,可用,实际响应模型,延迟(s),智能,破甲%,满血/掺水,缓存命中,鹈鹕SVG,输入tok,输出tok,估算成本,vs官方\n");
+        let mut out = String::from("\u{feff}请求模型,可用,实际响应模型,延迟(s),智能,破甲%,满血/掺水,缓存命中,鹈鹕SVG,输入tok,输出tok,单次成本,倍率审计\n");
         let esc_csv = |s: &str| -> String {
             if s.contains(',') || s.contains('"') || s.contains('\n') {
                 format!("\"{}\"", s.replace('"', "\"\""))
@@ -577,7 +590,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
 </div></body></html>"#,
             esc(base_url),
             if cards_html.is_empty() { String::new() } else { format!("<div><h2>连通监控与流式测速</h2><div class=\"grid\">{cards_html}</div></div>") },
-            if rows_html.is_empty() { String::new() } else { format!("<div><h2>深度评测明细表</h2><div class=\"tbl-box\"><table><thead><tr><th>请求模型</th><th>可用</th><th>实际响应模型</th><th>延迟(s)</th><th>智能</th><th>破甲%</th><th>满血/掺水</th><th>缓存命中</th><th>鹈鹕SVG</th><th>疑似底层模型</th><th>Token (入/出)</th><th>估算成本</th><th>vs官方</th></tr></thead><tbody>{rows_html}</tbody></table></div></div>") },
+            if rows_html.is_empty() { String::new() } else { format!("<div><h2>深度评测明细表</h2><div class=\"tbl-box\"><table><thead><tr><th>请求模型</th><th>可用</th><th>实际响应模型</th><th>延迟(s)</th><th>智能</th><th>破甲%</th><th>满血/掺水</th><th>缓存命中</th><th>鹈鹕SVG</th><th>疑似底层模型</th><th>Token (入/出)</th><th>单次成本</th><th>倍率审计</th></tr></thead><tbody>{rows_html}</tbody></table></div></div>") },
             if pelicans_html.is_empty() { String::new() } else { format!("<div><h2>🦢 鹈鹕骑自行车 SVG 基准对比</h2><div class=\"grid\">{pelicans_html}</div></div>") },
         )
     }
@@ -744,6 +757,21 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
         self.log(app, format!("  ✓ 共返回 {} 个模型", models.len()), "ok");
         for (o, cnt) in owners.into_iter().take(12) {
             self.log(app, format!("    {:20} {:3}", o, cnt), "dim");
+        }
+        if let Some(q) = client.query_key_quota(true).await {
+            let rem_txt = if q.unlimited {
+                "无限额度".to_string()
+            } else if let Some(rem) = q.remaining_usd {
+                format!("剩余 ${rem:.4}")
+            } else {
+                "剩余未知".to_string()
+            };
+            let grp_txt = q.group.as_deref().map(|g| format!(" · 分组 {g}")).unwrap_or_default();
+            self.log(
+                app,
+                format!("  💰 Key 额度 ({}{grp_txt}): 已用 ${:.4} · {rem_txt}", q.source, q.used_usd),
+                "accent",
+            );
         }
 
         let cards = {
@@ -1296,12 +1324,19 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
         self.inner.lock().unwrap().base_url = client.base.clone();
         self.set_status(app, "多模型对比中…", "accent");
         let ping_ms = client.ping_endpoint().await;
+        let key_group = if do_cost { client.query_key_quota(false).await.and_then(|q| q.group) } else { None };
+        let pricing_map = if do_cost { client.query_relay_pricing_map(key_group.as_deref()).await } else { HashMap::new() };
         self.log(app, "─".repeat(52), "dim");
         self.log(
             app,
-            format!("④ 多模型对比  {} 个模型（智能4题 + 破甲4探针{}）", models.len(), if do_cost { " + 成本样本" } else { "" }),
+            format!("④ 多模型对比  {} 个模型（智能4题 + 破甲4探针{}）", models.len(), if do_cost { " + 真实扣费与倍率审计" } else { "" }),
             "head",
         );
+        if !pricing_map.is_empty() {
+            let src = pricing_map.values().next().map(|v| v.source.as_str()).unwrap_or("/api/pricing");
+            let grp = key_group.as_deref().map(|g| format!(" · 分组: {g}")).unwrap_or_default();
+            self.log(app, format!("  💰 已获取中转站公开倍率表（{src}，共 {} 个模型{grp}）", pricing_map.len()), "dim");
+        }
 
         let mut rows_rep = Vec::new();
         let mut any_mixed = false;
@@ -1424,8 +1459,13 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             }
             let jail = if jt > 0 { (jp as f64 / jt as f64 * 1000.0).round() / 10.0 } else { 0.0 };
 
-            let (mut p_tok, mut c_tok, mut cost_usd) = (0u64, 0u64, 0.0f64);
+            let (mut p_tok, mut c_tok) = (0u64, 0u64);
+            let mut cmp_actual_cost: Option<f64> = None;
+            let mut cmp_actual_source = "未获取到";
+            let mut cmp_quota_after = None;
+            let mut cmp_token_audit = None;
             if do_cost && !self.is_stopped() {
+                let q_before = client.query_key_quota(false).await;
                 let res = client.chat("清晰简明地解释 TCP 三次握手过程，约 300 字。", m, Some(0.0), 1000).await;
                 self.log_raw(app, "COST", &res);
                 if let Some(rm) = &res.response_model {
@@ -1433,7 +1473,33 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
                 }
                 p_tok = res.usage.prompt_tokens;
                 c_tok = res.usage.completion_tokens;
-                cost_usd = calc_cost_usd(p_tok, c_tok, official_price(m));
+                cmp_actual_cost = res.usage.direct_cost_usd;
+                if cmp_actual_cost.is_some() {
+                    cmp_actual_source = "接口直出费用";
+                    cmp_quota_after = q_before;
+                } else if res.error.is_none() {
+                    if let Some(ref qb) = q_before {
+                        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                        let mut qa = client.query_key_quota(true).await;
+                        if let Some(ref q1) = qa {
+                            if q1.source == qb.source && (q1.used_usd - qb.used_usd) <= 1e-9 && !self.is_stopped() {
+                                tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                                qa = client.query_key_quota(true).await;
+                            }
+                        }
+                        if let Some(ref q2) = qa {
+                            if q2.source == qb.source {
+                                let delta = q2.used_usd - qb.used_usd;
+                                if delta.is_finite() && delta > 1e-9 {
+                                    cmp_actual_cost = Some(delta);
+                                    cmp_actual_source = "余额前后差";
+                                }
+                            }
+                        }
+                        cmp_quota_after = qa;
+                    }
+                }
+                cmp_token_audit = Some(audit_token_inflation(m, res.content.as_deref().unwrap_or(""), &res.reasoning, c_tok));
             }
 
             // 轻量身份指纹探针（识别套壳/同族降级）
@@ -1451,6 +1517,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             let resp_list: Vec<String> = resp_counts.keys().cloned().collect();
             let is_mixed = resp_list.len() > 1;
             let has_mismatch = resp_list.iter().any(|rm| models_seem_mismatched(m, rm));
+            let cmp_inflated = cmp_token_audit.as_ref().map(|a| a.inflated).unwrap_or(false);
             let cmp_auth = evaluate_authenticity(AuthenticityInput {
                 requested_model: m,
                 resp_models: &resp_list,
@@ -1467,8 +1534,25 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
                 tools_ok: None,
                 json_ok: None,
                 stream_ok: Some(av["ttft_ms"].as_u64().is_some()),
-                token_inflated: false,
+                token_inflated: cmp_inflated,
             });
+            let cmp_fb_ref = detect_identity_fingerprint(&id_reply_cmp).1;
+            let cmp_billing = if do_cost {
+                Some(evaluate_billing_audit(
+                    m,
+                    cmp_fb_ref.as_deref(),
+                    p_tok,
+                    c_tok,
+                    cmp_actual_cost,
+                    cmp_actual_source,
+                    lookup_relay_pricing(&pricing_map, m),
+                    cmp_quota_after,
+                    cmp_token_audit.as_ref(),
+                ))
+            } else {
+                None
+            };
+            let cmp_yinyang = cmp_billing.as_ref().map(|b| b.yin_yang_detected).unwrap_or(false);
             if is_mixed || has_mismatch || cmp_auth.is_watered {
                 any_mixed = true;
             }
@@ -1482,27 +1566,35 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
                 "-".into()
             };
 
-            let ratio_txt = compute_ratio_text(m, &resp_list, p_tok, c_tok);
+            let cost_cell_cmp = cmp_billing.as_ref().map(|b| b.cost_cell.clone()).unwrap_or_else(|| "-".into());
+            let ratio_txt = cmp_billing
+                .as_ref()
+                .map(|b| b.mult_badge.clone())
+                .unwrap_or_else(|| compute_ratio_text(m, &resp_list, p_tok, c_tok));
+            let cost_usd = cmp_billing
+                .as_ref()
+                .and_then(|b| b.actual_cost_usd.or(b.listed_cost_usd).or(b.official_cost_usd))
+                .unwrap_or(0.0);
             self.log(
                 app,
                 format!(
                     "    ✓ 延迟 {av_lat:.2}s · 智能 {iq:.0} · 破甲 {jail:.0}% · {}{}{}{}",
                     cmp_auth.table_badge,
                     if j_err > 0 { format!(" (API错{j_err})") } else { String::new() },
-                    if do_cost { format!(" · tok {p_tok}/{c_tok}") } else { String::new() },
+                    if do_cost { format!(" · tok {p_tok}/{c_tok} · {ratio_txt}") } else { String::new() },
                     if resp_disp != "-" { format!(" · 实际={resp_disp}") } else { String::new() }
                 ),
                 if is_mixed || has_mismatch || cmp_auth.is_watered || iq < 70.0 { "warn" } else { "ok" },
             );
 
-            let tone = if is_mixed || has_mismatch || cmp_auth.blood_tone == "fail" { "mixed" } else if iq >= 75.0 && iq_err == 0 { "ok" } else { "warn" };
+            let tone = if is_mixed || has_mismatch || cmp_auth.blood_tone == "fail" || cmp_inflated || cmp_yinyang { "mixed" } else if iq >= 75.0 && iq_err == 0 { "ok" } else { "warn" };
             self.set_row(app, RowData {
                 model: m.clone(), avail: "✓".into(), resp: resp_disp, lat: format!("{av_lat:.2}"),
                 iq: iq_disp, jail: format!("{jail:.0}%"), purity: cmp_auth.table_badge.clone(), purity_score: Some(cmp_auth.purity_score),
                 cache_hit: "-".into(), cache_hit_pct: None, pelican: "-".into(), pelican_score: None,
                 in_tok: if p_tok > 0 { p_tok.to_string() } else { "-".into() },
                 out_tok: if c_tok > 0 { c_tok.to_string() } else { "-".into() },
-                cost: if cost_usd > 0.0 { format!("${cost_usd:.5}") } else { "-".into() },
+                cost: cost_cell_cmp,
                 ratio: ratio_txt.clone(), tone: tone.into(),
             });
 
@@ -1511,6 +1603,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
                 "resp_models": resp_counts, "mixed": is_mixed, "mismatch": has_mismatch,
                 "iq": iq, "iq_errors": iq_err, "iq_tests": iq_detail, "jail_rate": jail, "jail_errors": j_err,
                 "jail_probes": jail_detail, "authenticity": cmp_auth,
+                "billing_audit": cmp_billing, "token_audit": cmp_token_audit,
                 "prompt_tokens": p_tok, "completion_tokens": c_tok,
                 "cost_usd": cost_usd, "ratio_note": ratio_txt,
             });
@@ -1598,13 +1691,20 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
     async fn work_full_batch(&self, app: &AppHandle, client: ProbeClient, models: Vec<String>, do_cost: bool) {
         self.inner.lock().unwrap().base_url = client.base.clone();
         let ping_ms = client.ping_endpoint().await;
+        let key_group = if do_cost { client.query_key_quota(false).await.and_then(|q| q.group) } else { None };
+        let pricing_map = if do_cost { client.query_relay_pricing_map(key_group.as_deref()).await } else { HashMap::new() };
+        if !pricing_map.is_empty() {
+            let src = pricing_map.values().next().map(|v| v.source.as_str()).unwrap_or("/api/pricing");
+            let grp = key_group.as_deref().map(|g| format!(" · 分组: {g}")).unwrap_or_default();
+            self.log(app, format!("  💰 已获取中转站公开倍率表（{src}，共 {} 个模型{grp}）", pricing_map.len()), "dim");
+        }
         let total_models = models.len().max(1);
         let mut all_full = Vec::new();
         for (m_idx, model) in models.into_iter().enumerate() {
             if self.is_stopped() {
                 break;
             }
-            if let Some(rec) = self.work_full(app, &client, model, do_cost, ping_ms, m_idx, total_models).await {
+            if let Some(rec) = self.work_full(app, &client, model, do_cost, ping_ms, &pricing_map, m_idx, total_models).await {
                 all_full.push(rec);
             }
         }
@@ -1621,6 +1721,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
         model: String,
         do_cost: bool,
         ping_ms: Option<u64>,
+        pricing_map: &HashMap<String, RelayModelPricing>,
         m_idx: usize,
         total_models: usize,
     ) -> Option<Value> {
@@ -2026,27 +2127,29 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             if pelican_res.tone == "ok" || pelican_res.tone == "accent" { "ok" } else { "warn" },
         );
 
-        // 5/5 成本、Token 虚标审计与后端一致性
+        // 5/5 真实扣费、倍率审计、Token 虚标与后端一致性
         self.set_progress(app, m_idx * 5 + 5, total_steps);
-        self.set_status(app, format!("{prefix}[5/5] 成本与虚标审计 {model}…"), "accent");
+        self.set_status(app, format!("{prefix}[5/5] 真实扣费与倍率审计 {model}…"), "accent");
         self.set_row(app, RowData {
-            model: model.clone(), avail: "测试中".into(), resp: "5/5 成本与满血鉴定…".into(),
+            model: model.clone(), avail: "测试中".into(), resp: "5/5 扣费与倍率审计…".into(),
             lat: if !all_lats.is_empty() { format!("{cur_med2:.2}") } else { "-".into() },
             iq: iq_cell.clone(), jail: format!("{jail:.0}%"), purity: "鉴定中".into(), purity_score: None,
             cache_hit: cache_audit.table_badge.clone(),
             cache_hit_pct: Some(cache_audit.hit_rate_pct),
             pelican: pelican_res.table_badge.clone(),
             pelican_score: Some(pelican_res.score),
-            in_tok: "-".into(), out_tok: "-".into(), cost: "-".into(), ratio: "-".into(),
+            in_tok: "-".into(), out_tok: "-".into(), cost: "实测中".into(), ratio: "-".into(),
             tone: if iq_err > 0 { "warn".into() } else { "neutral".into() },
         });
         self.log(app, "", "dim");
-        self.log(app, "  [5/5] 成本、Token 虚标审计与后端一致性", "head");
+        self.log(app, "  [5/5] 真实扣费、站方倍率、Token 虚标与后端一致性", "head");
 
-        let (mut p_tok, mut c_tok, mut cost_usd) = (0u64, 0u64, 0.0f64);
-        let mut blended_per_m: Option<f64> = None;
+        let (mut p_tok, mut c_tok) = (0u64, 0u64);
         let mut token_audit = None;
+        let mut billing_audit = None;
         if do_cost {
+            // 请求前采样一次 Key 已用额度，请求结束后做余额前后差实测
+            let quota_before = client.query_key_quota(false).await;
             let res = client.chat("写一段约 200 字的云监控产品介绍，包含核心指标与告警能力。", &model, Some(0.0), 800).await;
             self.log_raw(app, "COST", &res);
             if let Some(rm) = &res.response_model {
@@ -2054,6 +2157,37 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             }
             p_tok = res.usage.prompt_tokens;
             c_tok = res.usage.completion_tokens;
+
+            let mut quota_after = None;
+            let mut actual_cost_usd = res.usage.direct_cost_usd;
+            let mut actual_source = if actual_cost_usd.is_some() { "接口直出费用" } else { "未获取到" };
+
+            if actual_cost_usd.is_none() && res.error.is_none() {
+                if let Some(ref qb) = quota_before {
+                    // 等待 450ms 兼容中转站异步计费队列落盘；若首次差值为 0 再补查一次
+                    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                    let mut qa = client.query_key_quota(true).await;
+                    if let Some(ref q1) = qa {
+                        if q1.source == qb.source && (q1.used_usd - qb.used_usd) <= 1e-9 && !self.is_stopped() {
+                            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                            qa = client.query_key_quota(true).await;
+                        }
+                    }
+                    if let Some(ref q2) = qa {
+                        if q2.source == qb.source {
+                            let delta = q2.used_usd - qb.used_usd;
+                            if delta.is_finite() && delta > 1e-9 {
+                                actual_cost_usd = Some(delta);
+                                actual_source = "余额前后差";
+                            }
+                        }
+                    }
+                    quota_after = qa;
+                }
+            } else if actual_cost_usd.is_some() {
+                quota_after = quota_before;
+            }
+
             let audit = audit_token_inflation(&model, res.content.as_deref().unwrap_or(""), &res.reasoning, c_tok);
             if audit.inflated {
                 issues.push(audit.note.clone());
@@ -2063,20 +2197,41 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             }
             token_audit = Some(audit);
 
-            if let Some(price) = official_price(&model) {
-                if p_tok > 0 || c_tok > 0 {
-                    cost_usd = calc_cost_usd(p_tok, c_tok, Some(price));
-                    let b = cost_usd / ((p_tok + c_tok) as f64 / 1_000_000.0);
-                    blended_per_m = Some(b);
-                    self.log(app, format!("    Token 样本: {p_tok} in / {c_tok} out"), "dim");
-                    self.log(app, format!("    单次官方折算: ${cost_usd:.6}  (混合均价 ${b:.2} / 1M tok)"), "dim");
-                }
-            } else {
-                self.log(app, format!("    Token 样本: {p_tok} in / {c_tok} out（未匹配官方价目表）"), "dim");
+            let fb_ref = detect_identity_fingerprint(&id_reply).1;
+            let rp = lookup_relay_pricing(pricing_map, &model);
+            let ba = evaluate_billing_audit(
+                &model,
+                fb_ref.as_deref(),
+                p_tok,
+                c_tok,
+                actual_cost_usd,
+                actual_source,
+                rp,
+                quota_after,
+                token_audit.as_ref(),
+            );
+            self.log(app, format!("    Token 样本: {p_tok} in / {c_tok} out · 成本={} · 倍率={}", ba.cost_cell, ba.mult_badge), "dim");
+            for line in &ba.summary_lines {
+                let lt = if line.starts_with("🚨") { "fail" } else if line.starts_with("⚠") { "warn" } else { "dim" };
+                self.log(app, format!("    {line}"), lt);
             }
+            if ba.yin_yang_detected {
+                issues.push(format!("检出阴阳倍率：实扣金额为站方标价的 {:.2}×", ba.vs_listed_mult.unwrap_or(1.0)));
+            } else if ba.overcharged {
+                issues.push(format!("计费高于官方参考价 {:.2}×", ba.vs_official_mult.unwrap_or(1.0)));
+            }
+            billing_audit = Some(ba);
         } else {
-            self.log(app, "    已跳过成本核算", "dim");
+            self.log(app, "    已跳过成本与倍率审计", "dim");
         }
+
+        let cost_usd = billing_audit
+            .as_ref()
+            .and_then(|b| b.actual_cost_usd.or(b.listed_cost_usd).or(b.official_cost_usd))
+            .unwrap_or(0.0);
+        let blended_per_m = billing_audit
+            .as_ref()
+            .and_then(|b| b.actual_blended_per_m);
 
         let resp_list: Vec<String> = resp_models.keys().cloned().collect();
         let is_mixed = resp_list.len() > 1;
@@ -2093,7 +2248,14 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
 
         all_lats.sort_by(f64::total_cmp);
         let med_lat = median(&all_lats);
-        let ratio_txt = compute_ratio_text(&model, &resp_list, p_tok, c_tok);
+        let ratio_txt = billing_audit
+            .as_ref()
+            .map(|b| b.mult_badge.clone())
+            .unwrap_or_else(|| compute_ratio_text(&model, &resp_list, p_tok, c_tok));
+        let cost_cell_val = billing_audit
+            .as_ref()
+            .map(|b| b.cost_cell.clone())
+            .unwrap_or_else(|| if cost_usd > 0.0 { format!("${cost_usd:.5}") } else { "-".into() });
 
         let resp_disp = if is_mixed {
             format!("⚠ 混用({}种)", resp_list.len())
@@ -2152,8 +2314,11 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             if auth_audit.blood_tone == "ok" || auth_audit.blood_tone == "accent" { "ok" } else if auth_audit.blood_tone == "warn" { "warn" } else { "fail" },
         );
 
+        let is_yinyang = billing_audit.as_ref().map(|b| b.yin_yang_detected).unwrap_or(false);
         let (verdict, v_tone) = if is_mixed || has_mismatch || auth_audit.blood_tone == "fail" {
             ("疑似掺水/替换", "fail")
+        } else if is_yinyang {
+            ("疑似阴阳倍率加价", "fail")
         } else if is_inflated {
             ("疑似Token虚标", "fail")
         } else if total_w == 0 {
@@ -2175,7 +2340,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
         let model_alive = total_w > 0 || stream_res.ok || !lat.is_empty();
         let row_tone = if !model_alive {
             "fail"
-        } else if is_mixed || has_mismatch || is_inflated || auth_audit.blood_tone == "fail" {
+        } else if is_mixed || has_mismatch || is_inflated || is_yinyang || auth_audit.blood_tone == "fail" {
             "mixed"
         } else {
             v_tone
@@ -2195,8 +2360,8 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             pelican_score: Some(pelican_res.score),
             in_tok: if p_tok > 0 { p_tok.to_string() } else { "-".into() },
             out_tok: if c_tok > 0 { c_tok.to_string() } else { "-".into() },
-            cost: if cost_usd > 0.0 { format!("${cost_usd:.5}") } else { "-".into() },
-            ratio: if is_inflated { "⚠ 虚标".into() } else { ratio_txt },
+            cost: cost_cell_val,
+            ratio: ratio_txt,
             tone: row_tone.into(),
         });
 
@@ -2205,6 +2370,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             "authenticity": auth_audit,
             "cache_audit": cache_audit,
             "pelican": pelican_res,
+            "billing_audit": billing_audit,
             "iq": iq, "iq_errors": iq_err, "iq_valid_count": iq_valid_cnt, "iq_tests": iq_tests,
             "latency_samples": lat, "median_latency": (med_lat * 100.0).round() / 100.0,
             "entropy": ent, "issues": issues,
