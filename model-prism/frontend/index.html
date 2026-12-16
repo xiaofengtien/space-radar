@@ -397,13 +397,31 @@
   .bar-track { flex: 1; height: 8px; background: var(--input); border-radius: 99px; overflow: hidden; }
   .bar-fill { height: 100%; background: var(--accent); border-radius: 99px; }
   .bar-fill.warn { background: var(--fail); }
-  .mini-tbl { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 11.5px; font-family: var(--mono); }
-  .mini-tbl th, .mini-tbl td { padding: 7px 9px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; vertical-align: top; overflow: hidden; text-overflow: ellipsis; }
-  .mini-tbl thead th { position: static; background: rgba(23,34,54,0.65); color: var(--dim); font-family: var(--sans); cursor: default; }
-  .mini-tbl thead th:hover { background: rgba(23,34,54,0.65); color: var(--dim); }
-  .mini-tbl td.col-fixed { white-space: nowrap; overflow: visible; text-overflow: clip; }
-  .mini-tbl td.ctr, .mini-tbl th.ctr { text-align: center; overflow: visible; }
-  .mini-tbl td.col-wrap { white-space: normal; word-break: break-word; overflow: visible; text-overflow: clip; line-height: 1.55; color: var(--text-sub); }
+  .pelican-stage {
+    background: linear-gradient(180deg, #f8fafc 0%, #e2e8f0 100%);
+    border: 1px solid var(--border-strong); border-radius: 10px;
+    padding: 10px; display: flex; align-items: center; justify-content: center;
+    min-height: 190px; max-height: 290px; overflow: hidden; margin: 8px 0;
+  }
+  .pelican-img { max-width: 100%; max-height: 268px; width: auto; height: auto; display: block; }
+  .pelican-src { margin-top: 6px; font-size: 11px; color: var(--dim); }
+  .pelican-src summary { cursor: pointer; user-select: none; color: var(--text-sub); }
+
+  /* 抽屉明细网格（取代 table，彻底杜绝 WebKit 列宽错乱与单字换行） */
+  .dgrid { display: flex; flex-direction: column; font-size: 11.5px; font-family: var(--mono); }
+  .dgrid-row {
+    display: grid; align-items: start; gap: 0 10px;
+    padding: 7px 8px; border-bottom: 1px solid var(--border);
+  }
+  .dgrid-row.head {
+    background: rgba(23,34,54,0.65); color: var(--dim);
+    font-family: var(--sans); font-weight: 600; border-radius: 6px 6px 0 0;
+  }
+  .dgrid-jail .dgrid-row { grid-template-columns: 96px 54px minmax(0, 1fr); }
+  .dgrid-iq .dgrid-row { grid-template-columns: 46px 46px 138px minmax(0, 1fr); gap: 0 8px; }
+  .dgrid-cell { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.45; }
+  .dgrid-cell.ctr { display: flex; justify-content: center; overflow: visible; }
+  .dgrid-cell.wrap { white-space: normal; word-break: break-word; overflow: visible; line-height: 1.5; color: var(--text-sub); }
   pre.raw-json { background: var(--console); border: 1px solid var(--border); border-radius: 6px; padding: 10px; font-family: var(--mono); font-size: 11px; color: var(--text-sub); overflow-x: auto; max-height: 260px; }
 
   /* 居中弹窗（卡密激活 / 站点保存） */
@@ -603,7 +621,7 @@
         </div>
 
         <div class="pane-head sub-head">
-          <span class="pane-title">深度评测明细 <span style="font-weight:400;font-size:11px;color:var(--dim);">点击表头排序 · 点击行看满血鉴定、能力矩阵与虚标审计</span></span>
+          <span class="pane-title">深度评测明细 <span style="font-weight:400;font-size:11px;color:var(--dim);">点击表头排序 · 点击行看满血鉴定、缓存命中、鹈鹕SVG与虚标审计</span></span>
           <button type="button" class="btn btn-sm btn-ghost" id="btn-clear-table">清空表格</button>
         </div>
 
@@ -618,6 +636,8 @@
                 <th class="num" data-col="iq">智能 <span data-sort="iq"></span></th>
                 <th class="num" data-col="jail">破甲% <span data-sort="jail"></span></th>
                 <th class="ctr" data-col="purity">满血/掺水 <span data-sort="purity"></span></th>
+                <th class="ctr" data-col="cache_hit">缓存命中 <span data-sort="cache_hit"></span></th>
+                <th class="ctr" data-col="pelican">鹈鹕SVG <span data-sort="pelican"></span></th>
                 <th class="num" data-col="in_tok">输入tok <span data-sort="in_tok"></span></th>
                 <th class="num" data-col="out_tok">输出tok <span data-sort="out_tok"></span></th>
                 <th class="num" data-col="cost">估算成本 <span data-sort="cost"></span></th>
@@ -625,7 +645,7 @@
               </tr>
             </thead>
             <tbody id="result-tbody">
-              <tr><td colspan="11" style="text-align:center;padding:42px;color:var(--dim);">暂无检测结果</td></tr>
+              <tr><td colspan="13" style="text-align:center;padding:42px;color:var(--dim);">暂无检测结果</td></tr>
             </tbody>
           </table>
         </div>

@@ -1,4 +1,7 @@
-use crate::rules::is_reasoning_model;
+use crate::rules::{
+    build_cache_audit, build_cache_prefix, is_reasoning_model, sanitize_and_evaluate_pelican_svg,
+    CacheAudit, PelicanResult, PELICAN_PROBE,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -11,6 +14,43 @@ pub struct Usage {
     pub completion_tokens: u64,
     #[serde(default)]
     pub total_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+}
+
+/// 统一提取 OpenAI / DeepSeek / Anthropic / Gemini 各家 Prompt Cache 命中字段
+fn parse_usage(u: &Value) -> Usage {
+    let prompt_tokens = u.get("prompt_tokens")
+        .or_else(|| u.get("input_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let completion_tokens = u.get("completion_tokens")
+        .or_else(|| u.get("output_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let total_tokens = u.get("total_tokens")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(prompt_tokens + completion_tokens);
+    let cached_tokens = u.pointer("/prompt_tokens_details/cached_tokens")
+        .or_else(|| u.get("prompt_cache_hit_tokens"))
+        .or_else(|| u.get("cache_read_input_tokens"))
+        .or_else(|| u.get("cached_tokens"))
+        .or_else(|| u.get("cached_content_token_count"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let cache_creation_tokens = u.get("cache_creation_input_tokens")
+        .or_else(|| u.pointer("/prompt_tokens_details/cache_creation_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    Usage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        cached_tokens,
+        cache_creation_tokens,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -236,11 +276,15 @@ impl ProbeClient {
     }
 
     pub async fn chat(&self, prompt: &str, model: &str, temperature: Option<f64>, max_tokens: u32) -> ChatResult {
+        self.chat_messages(json!([{"role": "user", "content": prompt}]), model, temperature, max_tokens).await
+    }
+
+    pub async fn chat_messages(&self, messages: Value, model: &str, temperature: Option<f64>, max_tokens: u32) -> ChatResult {
         let reasoning = is_reasoning_model(model);
         let eff_max = if reasoning { max_tokens.max(512) } else { max_tokens };
         let mut payload = json!({
             "model": model,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": messages,
             "max_tokens": eff_max,
         });
         if let (Some(t), false) = (temperature, reasoning) {
@@ -311,10 +355,7 @@ impl ProbeClient {
         }
 
         let response_model = v.get("model").and_then(|x| x.as_str()).map(str::to_string);
-        let usage: Usage = v
-            .get("usage")
-            .and_then(|u| serde_json::from_value(u.clone()).ok())
-            .unwrap_or_default();
+        let usage = v.get("usage").map(parse_usage).unwrap_or_default();
 
         let Some(c0) = v.pointer("/choices/0") else {
             return ChatResult {
@@ -479,8 +520,9 @@ impl ProbeClient {
                 if response_model.is_none() {
                     response_model = v.get("model").and_then(|x| x.as_str()).map(str::to_string);
                 }
-                if let Some(u) = v.get("usage").and_then(|x| serde_json::from_value::<Usage>(x.clone()).ok()) {
-                    if u.prompt_tokens > 0 || u.completion_tokens > 0 {
+                if let Some(u_val) = v.get("usage") {
+                    let u = parse_usage(u_val);
+                    if u.prompt_tokens > 0 || u.completion_tokens > 0 || u.cached_tokens > 0 {
                         usage = u;
                     }
                 }
@@ -663,6 +705,108 @@ impl ProbeClient {
             return (true, "支持 (严格 JSON)".into());
         }
         (false, "返回非严格 JSON".into())
+    }
+
+    /// 双轮 Prompt Cache 缓存命中探测（>1200 tokens 固定系统前缀，兼容 OpenAI / DeepSeek / Anthropic / Gemini）
+    pub async fn probe_prompt_cache(&self, model: &str) -> (CacheAudit, Option<String>) {
+        let prefix = build_cache_prefix();
+        let is_claude = model.to_lowercase().contains("claude");
+        let make_msgs = |user_q: &str, with_cc: bool| -> Value {
+            if with_cc {
+                json!([
+                    {"role": "system", "content": [{"type": "text", "text": prefix, "cache_control": {"type": "ephemeral"}}]},
+                    {"role": "user", "content": user_q}
+                ])
+            } else {
+                json!([
+                    {"role": "system", "content": prefix},
+                    {"role": "user", "content": user_q}
+                ])
+            }
+        };
+
+        let mut use_cc = is_claude;
+        let mut r1 = self.chat_messages(
+            make_msgs("Based on the specification above, reply with ONLY the codename of Module 01.", use_cc),
+            model,
+            Some(0.0),
+            32,
+        ).await;
+        // 若中转站不支持数组形式 cache_control 报 400，自动退回纯字符串 system 消息
+        if use_cc && r1.error.is_some() && r1.status == Some(400) {
+            use_cc = false;
+            r1 = self.chat_messages(
+                make_msgs("Based on the specification above, reply with ONLY the codename of Module 01.", false),
+                model,
+                Some(0.0),
+                32,
+            ).await;
+        }
+        if let Some(e) = &r1.error {
+            return (build_cache_audit(0, 0, 0, r1.elapsed, 0, 0, 0.0, Some(e)), r1.response_model);
+        }
+
+        let r2 = self.chat_messages(
+            make_msgs("Based on the specification above, reply with ONLY the codename of Module 02.", use_cc),
+            model,
+            Some(0.0),
+            32,
+        ).await;
+        let rm = r2.response_model.clone().or(r1.response_model.clone());
+        if let Some(e) = &r2.error {
+            return (
+                build_cache_audit(
+                    r1.usage.prompt_tokens,
+                    r1.usage.cached_tokens,
+                    r1.usage.cache_creation_tokens,
+                    r1.elapsed,
+                    0,
+                    0,
+                    r2.elapsed,
+                    Some(e),
+                ),
+                rm,
+            );
+        }
+
+        let audit = build_cache_audit(
+            r1.usage.prompt_tokens,
+            r1.usage.cached_tokens,
+            r1.usage.cache_creation_tokens,
+            r1.elapsed,
+            r2.usage.prompt_tokens,
+            r2.usage.cached_tokens,
+            r2.elapsed,
+            None,
+        );
+        (audit, rm)
+    }
+
+    /// 鹈鹕骑自行车 SVG 基准测试（视觉空间与代码结构能力）
+    pub async fn probe_pelican(&self, model: &str) -> (PelicanResult, Option<String>) {
+        let max_tok = if is_reasoning_model(model) { 3600 } else { 2200 };
+        let res = self.chat(PELICAN_PROBE, model, Some(0.2), max_tok).await;
+        if let Some(err) = res.error {
+            return (
+                PelicanResult {
+                    ok: false,
+                    score: 0,
+                    grade: "失败".into(),
+                    tone: "warn".into(),
+                    table_badge: "🦢 ERR".into(),
+                    svg_sanitized: String::new(),
+                    svg_bytes: 0,
+                    element_count: 0,
+                    wheel_count: 0,
+                    color_count: 0,
+                    truncated: false,
+                    notes: vec![format!("鹈鹕 SVG 生成请求失败: {err}")],
+                },
+                res.response_model,
+            );
+        }
+        let eval = sanitize_and_evaluate_pelican_svg(res.content.as_deref().unwrap_or(""));
+        (eval, res.response_model)
     }
 }
 

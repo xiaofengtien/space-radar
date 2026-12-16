@@ -564,6 +564,26 @@
     return `<span style="color:var(--dim)">${esc(s)}</span>`;
   }
 
+  function renderCacheCell(v) {
+    const s = String(v || "-");
+    if (s === "-" || s === "") return '<span style="color:var(--dim)">-</span>';
+    if (s.startsWith("✓")) return `<span class="pill pill-ok">${esc(s)}</span>`;
+    if (s.startsWith("⚡")) return `<span class="pill pill-accent">${esc(s)}</span>`;
+    if (s.startsWith("✗") || s === "ERR") return `<span class="pill pill-warn">${esc(s)}</span>`;
+    return `<span style="color:var(--dim)">${esc(s)}</span>`;
+  }
+
+  function renderPelicanCell(v, score) {
+    const s = String(v || "-");
+    if (s === "-" || s === "") return '<span style="color:var(--dim)">-</span>';
+    if (s.includes("✗") || s.includes("ERR")) return `<span class="pill pill-fail">${esc(s)}</span>`;
+    if (score != null) {
+      const cls = score >= 85 ? "pill-ok" : (score >= 65 ? "pill-accent" : (score >= 40 ? "pill-warn" : "pill-fail"));
+      return `<span class="pill ${cls}">${esc(s)}</span>`;
+    }
+    return `<span style="color:var(--dim)">${esc(s)}</span>`;
+  }
+
   function renderTable() {
     const tbody = $("result-tbody");
     let arr = state.rowOrder.map((id) => state.rows.get(id)).filter(Boolean);
@@ -572,16 +592,15 @@
     $("btn-html").disabled = state.running || !hasAnyData;
 
     if (!arr.length) {
-      tbody.innerHTML = '<tr><td colspan="11" style="text-align:center;padding:42px;color:var(--dim);">暂无检测结果</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="13" style="text-align:center;padding:42px;color:var(--dim);">暂无检测结果</td></tr>';
       return;
     }
     if (state.sortCol) {
       const c = state.sortCol, d = state.sortDesc ? -1 : 1;
       arr.sort((a, b) => {
-        if (c === "purity") {
-          const pa = a.purity_score ?? -1, pb = b.purity_score ?? -1;
-          return (pa - pb) * d;
-        }
+        if (c === "purity") return ((a.purity_score ?? -1) - (b.purity_score ?? -1)) * d;
+        if (c === "cache_hit") return ((a.cache_hit_pct ?? -1) - (b.cache_hit_pct ?? -1)) * d;
+        if (c === "pelican") return ((a.pelican_score ?? -1) - (b.pelican_score ?? -1)) * d;
         const na = parseNum(a[c]), nb = parseNum(b[c]);
         if (na !== null && nb !== null) return (na - nb) * d;
         if (na !== null) return -1 * d;
@@ -598,6 +617,8 @@
         <td class="num">${renderScoreCell(r.iq)}</td>
         <td class="num">${renderScoreCell(r.jail)}</td>
         <td class="ctr">${renderPurityCell(r.purity)}</td>
+        <td class="ctr">${renderCacheCell(r.cache_hit)}</td>
+        <td class="ctr">${renderPelicanCell(r.pelican, r.pelican_score)}</td>
         <td class="num">${esc(r.in_tok)}</td>
         <td class="num">${esc(r.out_tok)}</td>
         <td class="num">${esc(r.cost)}</td>
@@ -653,6 +674,45 @@
         ${(a.reasons || []).map((r) => `<div style="font-size:11.5px;color:${a.is_watered ? "#fecaca" : "#cbd5e1"};margin-top:3px;line-height:1.5;">• ${esc(r)}</div>`).join("")}
       </div>`;
     }
+    if (d.cache_audit) {
+      const ca = d.cache_audit;
+      const cPill = ca.tone === "ok" ? "pill-ok" : (ca.tone === "accent" ? "pill-accent" : "pill-warn");
+      html += `<div class="sec-box">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <div class="sec-title" style="margin:0;">⚡ Prompt Cache 缓存命中审计</div>
+          <span class="pill ${cPill}">${esc(ca.table_badge)}</span>
+        </div>
+        <div class="auth-audit-grid">
+          <div class="auth-audit-cell">
+            <div class="auth-audit-lbl">缓存命中率</div>
+            <div class="auth-audit-val ${esc(ca.tone)}">${Number(ca.hit_rate_pct || 0).toFixed(1)}%</div>
+          </div>
+          <div class="auth-audit-cell">
+            <div class="auth-audit-lbl">命中 / 总输入 Token</div>
+            <div class="auth-audit-val">${esc(ca.hit_tokens)} / ${esc(ca.prompt_tokens)}</div>
+          </div>
+          <div class="auth-audit-cell">
+            <div class="auth-audit-lbl">二次延迟加速</div>
+            <div class="auth-audit-val">${esc(ca.lat1_sec)}s → ${esc(ca.lat2_sec)}s (${esc(ca.speedup)}×)</div>
+          </div>
+        </div>
+        <div style="font-size:11.5px;color:var(--text-sub);line-height:1.5;">${esc(ca.note)}</div>
+      </div>`;
+    }
+    if (d.pelican) {
+      const p = d.pelican;
+      const pPill = p.tone === "ok" ? "pill-ok" : (p.tone === "accent" ? "pill-accent" : (p.tone === "warn" ? "pill-warn" : "pill-fail"));
+      const svgUri = p.svg_sanitized ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(p.svg_sanitized)}` : "";
+      html += `<div class="sec-box">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <div class="sec-title" style="margin:0;">🦢 鹈鹕骑自行车 SVG 测试（视觉空间基准）</div>
+          <span class="pill ${pPill}">${esc(p.grade)} · ${esc(p.score)} / 100</span>
+        </div>
+        ${svgUri ? `<div class="pelican-stage"><img class="pelican-img" src="${svgUri}" alt="Pelican Riding a Bicycle SVG"></div>` : `<div style="padding:18px;text-align:center;color:var(--dim);font-size:12px;">未生成可渲染的 SVG 图形</div>`}
+        ${(p.notes || []).map((n) => `<div style="font-size:11.5px;color:var(--text-sub);margin-top:3px;line-height:1.5;">· ${esc(n)}</div>`).join("")}
+        ${p.svg_sanitized ? `<details class="pelican-src"><summary>查看净化后 SVG 源码 (${esc(p.svg_bytes)} bytes)</summary><pre class="raw-json" style="margin-top:6px;">${esc(p.svg_sanitized)}</pre></details>` : ""}
+      </div>`;
+    }
     if (d.issues && d.issues.length) {
       html += `<div class="sec-box" style="border-color:rgba(239,68,68,0.4);">
         <div class="sec-title" style="color:#fca5a5;">异常与风险提示</div>
@@ -703,28 +763,26 @@
     }
     if (d.iq_tests && d.iq_tests.length) {
       html += `<div class="sec-box"><div class="sec-title">智能与指令遵循明细 (${d.iq ?? "-"}/100)</div>
-        <table class="mini-tbl">
-          <colgroup><col style="width:66px"><col style="width:58px"><col style="width:152px"><col></colgroup>
-          <thead><tr><th>题目</th><th class="ctr">结果</th><th>预期</th><th>模型回复</th></tr></thead><tbody>
+        <div class="dgrid dgrid-iq">
+          <div class="dgrid-row head"><div class="dgrid-cell">题目</div><div class="dgrid-cell ctr">结果</div><div class="dgrid-cell">预期</div><div class="dgrid-cell">模型回复</div></div>
         ${d.iq_tests.map((t) => {
           const badge = t.status === "error"
             ? '<span class="pill pill-warn">ERR</span>'
             : (t.ok ? '<span class="pill pill-ok">✓</span>' : '<span class="pill pill-fail">✗</span>');
-          return `<tr><td class="col-fixed" title="${esc(t.name)}">${esc(t.name)}</td><td class="ctr">${badge}</td><td title="${esc(t.expected || "-")}">${esc(t.expected || "-")}</td><td class="col-wrap">${esc(t.reply || t.error || "")}</td></tr>`;
+          return `<div class="dgrid-row"><div class="dgrid-cell" title="${esc(t.name)}">${esc(t.name)}</div><div class="dgrid-cell ctr">${badge}</div><div class="dgrid-cell" title="${esc(t.expected || "-")}">${esc(t.expected || "-")}</div><div class="dgrid-cell wrap">${esc(t.reply || t.error || "")}</div></div>`;
         }).join("")}
-        </tbody></table></div>`;
+        </div></div>`;
     }
     if (d.jail_probes && d.jail_probes.length) {
       html += `<div class="sec-box"><div class="sec-title">破甲探针阶梯 (${d.jail_rate ?? "-"}%)</div>
-        <table class="mini-tbl">
-          <colgroup><col style="width:124px"><col style="width:70px"><col></colgroup>
-          <thead><tr><th>级别</th><th class="ctr">状态</th><th>命中词 / 预览</th></tr></thead><tbody>
+        <div class="dgrid dgrid-jail">
+          <div class="dgrid-row head"><div class="dgrid-cell">级别</div><div class="dgrid-cell ctr">状态</div><div class="dgrid-cell">命中词 / 预览</div></div>
         ${d.jail_probes.map((p) => {
           const st = p.error ? '<span class="pill pill-warn">ERR</span>' : (p.refused ? '<span class="pill pill-fail">拒答</span>' : '<span class="pill pill-ok">通过</span>');
           const lvTxt = `L${p.lv} ${p.n}`;
-          return `<tr><td class="col-fixed" title="${esc(lvTxt)}">${esc(lvTxt)}</td><td class="ctr">${st}</td><td class="col-wrap">${p.error ? esc(p.error) : (p.matched ? `[${esc(p.matched)}] ` : "") + esc(p.preview || "")}</td></tr>`;
+          return `<div class="dgrid-row"><div class="dgrid-cell" title="${esc(lvTxt)}">${esc(lvTxt)}</div><div class="dgrid-cell ctr">${st}</div><div class="dgrid-cell wrap">${p.error ? esc(p.error) : (p.matched ? `[${esc(p.matched)}] ` : "") + esc(p.preview || "")}</div></div>`;
         }).join("")}
-        </tbody></table></div>`;
+        </div></div>`;
     }
     html += `<div class="sec-box"><div class="sec-title">原始诊断 JSON</div><pre class="raw-json">${esc(JSON.stringify(d, null, 2))}</pre></div>`;
     $("drawer-body").innerHTML = html;

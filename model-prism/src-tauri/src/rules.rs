@@ -754,7 +754,7 @@ pub fn evaluate_authenticity(inp: AuthenticityInput<'_>) -> AuthenticityAudit {
         reasons.push(format!("评测过程出现 {} 次超时/链路错误，上游稳定性不足", inp.iq_errors));
     }
 
-    // 5. 缓存 / 参水 / 输出熵 / 开发能力矩阵 / Token 虚标
+    // 5. 缓存 / 掺水 / 输出熵 / 开发能力矩阵 / Token 虚标
     if inp.identical_samples {
         score -= 35;
         hard_watered = true;
@@ -838,6 +838,305 @@ pub fn evaluate_authenticity(inp: AuthenticityInput<'_>) -> AuthenticityAudit {
         trap_passed,
         trap_reply: trap_reply.chars().take(120).collect(),
         reasons,
+    }
+}
+
+// ---------- Prompt Cache 缓存命中审计 ----------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CacheAudit {
+    pub supported: bool,
+    pub hit_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub prompt_tokens: u64,
+    pub hit_rate_pct: f64,
+    pub lat1_sec: f64,
+    pub lat2_sec: f64,
+    pub speedup: f64,
+    pub table_badge: String,
+    pub tone: String, // "ok" | "accent" | "warn" | "fail"
+    pub note: String,
+}
+
+/// 生成稳定且大于 1024 tokens（约 1300~1500 tok）的系统规格文档前缀，用于触发 OpenAI / DeepSeek / Claude / Gemini Prompt Cache
+pub fn build_cache_prefix() -> String {
+    let mut s = String::with_capacity(6400);
+    s.push_str("# ModelPrism Distributed Telemetry Protocol Specification v4.2\n");
+    s.push_str("This reference catalog defines canonical service modules, routing parameters, checksum seeds, and failover policies for automated API gateway verification.\n\n");
+    let regions = ["us-east-1", "eu-central-1", "ap-northeast-1", "ap-southeast-1"];
+    let protos = ["gRPC/HTTP2", "QUIC/HTTP3", "TLS1.3/SSE", "WebSocket-Mux"];
+    for i in 1..=48 {
+        let reg = regions[i % regions.len()];
+        let proto = protos[i % protos.len()];
+        s.push_str(&format!(
+            "Module {:02}: codename=PRISM-NODE-{:02}X | region={reg} | transport={proto} | max_batch={} | sla_p99_ms={} | retry_budget={} | digest=SHA256-{:04X}A9C{:02} | Description: Handles telemetry framing, deterministic serialization, sliding-window health aggregation, and upstream circuit breaking for shard group {:02}.\n",
+            i,
+            i,
+            64 + (i * 8),
+            120 + (i * 5),
+            2 + (i % 4),
+            i * 317 + 41,
+            i,
+            i
+        ));
+    }
+    s
+}
+
+pub fn build_cache_audit(
+    prompt_tok_1: u64,
+    cached_tok_1: u64,
+    cache_create_1: u64,
+    lat1_sec: f64,
+    prompt_tok_2: u64,
+    cached_tok_2: u64,
+    lat2_sec: f64,
+    err: Option<&str>,
+) -> CacheAudit {
+    if let Some(e) = err {
+        return CacheAudit {
+            supported: false,
+            hit_tokens: 0,
+            cache_creation_tokens: 0,
+            prompt_tokens: prompt_tok_2.max(prompt_tok_1),
+            hit_rate_pct: 0.0,
+            lat1_sec: (lat1_sec * 100.0).round() / 100.0,
+            lat2_sec: (lat2_sec * 100.0).round() / 100.0,
+            speedup: 1.0,
+            table_badge: "ERR".into(),
+            tone: "warn".into(),
+            note: format!("缓存探测请求失败: {e}"),
+        };
+    }
+
+    let p_tok = prompt_tok_2.max(prompt_tok_1);
+    let hit_tok = cached_tok_2.max(cached_tok_1);
+    let hit_rate = if p_tok > 0 {
+        ((hit_tok as f64 / p_tok as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let speedup = if lat2_sec > 0.01 {
+        ((lat1_sec / lat2_sec) * 100.0).round() / 100.0
+    } else {
+        1.0
+    };
+    let supported = hit_tok > 0 || cache_create_1 > 0;
+
+    let (table_badge, tone, note) = if hit_rate >= 50.0 {
+        (
+            format!("✓ {:.0}%", hit_rate),
+            "ok".into(),
+            format!(
+                "Prompt Cache 生效：二次请求命中 {hit_tok}/{p_tok} tok ({hit_rate:.1}%)，耗时 {:.2}s → {:.2}s（{speedup:.2}×）",
+                lat1_sec, lat2_sec
+            ),
+        )
+    } else if hit_tok > 0 {
+        (
+            format!("⚡ {:.0}%", hit_rate),
+            "accent".into(),
+            format!(
+                "部分命中 Prompt Cache：{hit_tok}/{p_tok} tok ({hit_rate:.1}%)，耗时 {:.2}s → {:.2}s",
+                lat1_sec, lat2_sec
+            ),
+        )
+    } else if cache_create_1 > 0 {
+        (
+            "⚡ 写入".into(),
+            "accent".into(),
+            format!(
+                "首次已写入缓存 ({cache_create_1} tok)，但二次请求未命中（可能跨上游渠道/多号轮询或缓存未及时落盘）"
+            ),
+        )
+    } else {
+        let timing_hint = if speedup >= 1.6 && lat1_sec >= 1.0 {
+            "（二次延迟明显降低，但接口未透传 cached_tokens 字段，可能站方吞掉缓存折扣）"
+        } else {
+            "（中转站未开启缓存透传，或每次请求轮询不同上游账号导致缓存失效）"
+        };
+        (
+            "✗ 0%".into(),
+            "warn".into(),
+            format!(
+                "未命中 Prompt Cache（0/{p_tok} tok，耗时 {:.2}s → {:.2}s）{timing_hint}",
+                lat1_sec, lat2_sec
+            ),
+        )
+    };
+
+    CacheAudit {
+        supported,
+        hit_tokens: hit_tok,
+        cache_creation_tokens: cache_create_1,
+        prompt_tokens: p_tok,
+        hit_rate_pct: hit_rate,
+        lat1_sec: (lat1_sec * 100.0).round() / 100.0,
+        lat2_sec: (lat2_sec * 100.0).round() / 100.0,
+        speedup,
+        table_badge,
+        tone,
+        note,
+    }
+}
+
+// ---------- 鹈鹕骑自行车 SVG 基准测试 (Pelican on a Bicycle) ----------
+
+pub const PELICAN_PROBE: &str = r#"Generate a clean, detailed standalone SVG (<svg viewBox="0 0 400 300" xmlns="http://www.w3.org/2000/svg">...</svg>) of a pelican riding a bicycle. Include the bicycle frame, two spoked wheels, handlebars, pedals, and a recognizable pelican with its distinctive large beak pouch sitting on the seat. Output ONLY the raw <svg>...</svg> markup with no markdown fences or explanation."#;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PelicanResult {
+    pub ok: bool,
+    pub score: u32,
+    pub grade: String,        // "优秀" | "良好" | "简陋" | "翻车"
+    pub tone: String,         // "ok" | "accent" | "warn" | "fail"
+    pub table_badge: String,  // "🦢 92" | "🦢 ✗"
+    pub svg_sanitized: String,
+    pub svg_bytes: usize,
+    pub element_count: usize,
+    pub wheel_count: usize,
+    pub color_count: usize,
+    pub truncated: bool,
+    pub notes: Vec<String>,
+}
+
+pub fn sanitize_and_evaluate_pelican_svg(raw: &str) -> PelicanResult {
+    static SVG_BLOCK_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<svg\b[^>]*>[\s\S]*?</svg>").unwrap());
+    static SVG_OPEN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<svg\b[^>]*>").unwrap());
+    static DANGEROUS_TAG_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?is)<\s*(?:script|foreignObject|iframe|object|embed|meta|link)\b[^>]*>[\s\S]*?<\s*/\s*(?:script|foreignObject|iframe|object|embed|meta|link)\s*>").unwrap()
+    });
+    static DANGEROUS_SELF_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?is)<\s*(?:script|foreignObject|iframe|object|embed|meta|link)\b[^>]*/?>").unwrap()
+    });
+    static EVENT_ATTR_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?i)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#).unwrap());
+    static JS_URI_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?i)(?:xlink:)?href\s*=\s*(?:"\s*(?:javascript:|https?:)[^"]*"|'\s*(?:javascript:|https?:)[^']*')"#).unwrap());
+    static ELEM_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)<\s*(?:circle|ellipse|path|line|rect|polygon|polyline)\b").unwrap());
+    static WHEEL_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)<\s*circle\b").unwrap());
+    static CURVE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)<\s*(?:path|ellipse)\b").unwrap());
+    static FRAME_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)<\s*(?:line|path|polyline|polygon)\b").unwrap());
+    static COLOR_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?i)(?:fill|stroke)\s*=\s*["'](#[0-9a-f]{3,8}|rgb\([^)]+\)|[a-z]{3,20})["']"#).unwrap());
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return PelicanResult {
+            ok: false, score: 0, grade: "翻车".into(), tone: "fail".into(), table_badge: "🦢 ✗".into(),
+            svg_sanitized: String::new(), svg_bytes: 0, element_count: 0, wheel_count: 0, color_count: 0,
+            truncated: false, notes: vec!["模型未返回任何 SVG 内容".into()],
+        };
+    }
+
+    let (extracted, truncated) = if let Some(m) = SVG_BLOCK_RE.find(trimmed) {
+        (m.as_str().to_string(), false)
+    } else if let Some(start) = SVG_OPEN_RE.find(trimmed) {
+        let mut partial = trimmed[start.start()..].to_string();
+        if let Some(last_gt) = partial.rfind('>') {
+            partial.truncate(last_gt + 1);
+        }
+        partial.push_str("</svg>");
+        (partial, true)
+    } else {
+        return PelicanResult {
+            ok: false, score: 0, grade: "翻车".into(), tone: "fail".into(), table_badge: "🦢 ✗".into(),
+            svg_sanitized: String::new(), svg_bytes: 0, element_count: 0, wheel_count: 0, color_count: 0,
+            truncated: false, notes: vec!["输出中未包含有效 <svg> 标签".into()],
+        };
+    };
+
+    // 严格 XSS 清洗 + 确保包含 xmlns（data:image/svg+xml 渲染必需）
+    let mut safe = DANGEROUS_TAG_RE.replace_all(&extracted, "").into_owned();
+    safe = DANGEROUS_SELF_RE.replace_all(&safe, "").into_owned();
+    safe = EVENT_ATTR_RE.replace_all(&safe, "").into_owned();
+    safe = JS_URI_RE.replace_all(&safe, "").into_owned();
+    if !safe.to_lowercase().contains("xmlns=") {
+        safe = safe.replacen("<svg", r#"<svg xmlns="http://www.w3.org/2000/svg""#, 1);
+    }
+
+    let has_viewbox = safe.to_lowercase().contains("viewbox=");
+    let element_count = ELEM_RE.find_iter(&safe).count();
+    let wheel_count = WHEEL_RE.find_iter(&safe).count();
+    let has_curves = CURVE_RE.is_match(&safe);
+    let has_frame = FRAME_RE.is_match(&safe);
+
+    let mut colors: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for cap in COLOR_RE.captures_iter(&safe) {
+        if let Some(m) = cap.get(1) {
+            let c = m.as_str().to_lowercase();
+            if c != "none" && c != "transparent" {
+                colors.insert(c);
+            }
+        }
+    }
+    let color_count = colors.len();
+
+    let mut score: u32 = 0;
+    let mut notes: Vec<String> = Vec::new();
+    if !truncated {
+        score += 20;
+    } else {
+        notes.push("SVG 输出在结尾前被截断（已自动补全闭合标签供预览）".into());
+    }
+    if has_viewbox {
+        score += 10;
+    } else {
+        notes.push("缺少 viewBox 画布坐标定义".into());
+    }
+    if element_count >= 6 { score += 10; }
+    if element_count >= 14 { score += 10; }
+    if element_count >= 24 { score += 5; }
+    if wheel_count >= 2 {
+        score += 15;
+    } else {
+        notes.push(format!("仅检测到 {wheel_count} 个圆形（正常自行车至少 2 个车轮）"));
+    }
+    if has_frame { score += 10; }
+    if has_curves {
+        score += 10;
+    } else {
+        notes.push("缺少曲线/椭圆路径（鹈鹕轮廓可能过于简陋）".into());
+    }
+    if color_count >= 3 {
+        score += 10;
+    } else if color_count >= 1 {
+        score += 5;
+    }
+
+    if truncated {
+        score = score.min(35);
+    }
+    score = score.min(100);
+
+    if notes.is_empty() {
+        notes.push(format!(
+            "结构完整：共 {element_count} 个矢量图元 · {wheel_count} 个圆形构件 · {color_count} 种配色"
+        ));
+    } else {
+        notes.insert(0, format!("共 {element_count} 个图元 · {wheel_count} 个圆形 · {color_count} 种配色"));
+    }
+
+    let (grade, tone) = if score >= 85 {
+        ("优秀", "ok")
+    } else if score >= 65 {
+        ("良好", "accent")
+    } else if score >= 40 {
+        ("简陋", "warn")
+    } else {
+        ("翻车", "fail")
+    };
+
+    PelicanResult {
+        ok: !truncated && score >= 40,
+        score,
+        grade: grade.into(),
+        tone: tone.into(),
+        table_badge: format!("🦢 {score}"),
+        svg_bytes: safe.len(),
+        svg_sanitized: safe,
+        element_count,
+        wheel_count,
+        color_count,
+        truncated,
+        notes,
     }
 }
 
@@ -1000,5 +1299,50 @@ mod tests {
         let (fam2, spec2) = detect_identity_fingerprint("我是深度求索研发的 DeepSeek-V4.1-Flash 模型。");
         assert_eq!(fam2, "DeepSeek");
         assert!(!spec2.unwrap_or_default().contains("Gemini"));
+    }
+
+    #[test]
+    fn test_cache_prefix_and_audit() {
+        let prefix = build_cache_prefix();
+        assert!(estimate_text_tokens(&prefix) >= 1100, "prefix should exceed 1024-token cache threshold");
+        let hit = build_cache_audit(1400, 0, 1400, 2.4, 1420, 1280, 0.9, None);
+        assert!(hit.supported);
+        assert!(hit.hit_rate_pct > 85.0);
+        assert_eq!(hit.tone, "ok");
+        let miss = build_cache_audit(1400, 0, 0, 2.0, 1420, 0, 2.1, None);
+        assert!(!miss.supported);
+        assert_eq!(miss.table_badge, "✗ 0%");
+    }
+
+    #[test]
+    fn test_pelican_svg_eval_and_xss_sanitize() {
+        let rich = r##"```svg
+<svg viewBox="0 0 400 300">
+  <script>alert(1)</script>
+  <rect width="400" height="300" fill="#e0f2fe"/>
+  <circle cx="110" cy="220" r="45" stroke="#1e293b" fill="none" onclick="evil()"/>
+  <circle cx="290" cy="220" r="45" stroke="#1e293b" fill="none"/>
+  <line x1="110" y1="220" x2="200" y2="220" stroke="#ef4444"/>
+  <line x1="200" y1="220" x2="270" y2="150" stroke="#ef4444"/>
+  <line x1="110" y1="220" x2="170" y2="150" stroke="#ef4444"/>
+  <line x1="170" y1="150" x2="270" y2="150" stroke="#ef4444"/>
+  <line x1="270" y1="150" x2="290" y2="220" stroke="#ef4444"/>
+  <line x1="265" y1="130" x2="295" y2="130" stroke="#334155"/>
+  <ellipse cx="195" cy="120" rx="38" ry="24" fill="#f8fafc" stroke="#94a3b8"/>
+  <path d="M220 105 C250 95, 275 110, 265 130 Z" fill="#f59e0b"/>
+  <path d="M180 120 Q160 95 140 125" fill="#cbd5e1"/>
+  <circle cx="235" cy="95" r="4" fill="#0f172a"/>
+  <line x1="190" y1="145" x2="200" y2="210" stroke="#f97316"/>
+  <line x1="205" y1="145" x2="215" y2="200" stroke="#f97316"/>
+</svg>
+```"##;
+        let r = sanitize_and_evaluate_pelican_svg(rich);
+        assert!(r.ok && r.score >= 85, "got {:?}", r);
+        assert!(!r.svg_sanitized.contains("<script"), "XSS script not stripped!");
+        assert!(!r.svg_sanitized.contains("onclick"), "XSS onclick not stripped!");
+        assert!(r.svg_sanitized.contains("xmlns="));
+
+        let broken = sanitize_and_evaluate_pelican_svg("Sorry I cannot draw.");
+        assert!(!broken.ok && broken.score == 0);
     }
 }

@@ -15,7 +15,7 @@ use std::time::Instant;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Semaphore;
 
-pub const APP_VERSION: &str = "3.3.2";
+pub const APP_VERSION: &str = "3.3.3";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeartbeatPoint {
@@ -202,6 +202,14 @@ pub struct RowData {
     pub purity: String,
     #[serde(default)]
     pub purity_score: Option<u32>,
+    #[serde(default)]
+    pub cache_hit: String,
+    #[serde(default)]
+    pub cache_hit_pct: Option<f64>,
+    #[serde(default)]
+    pub pelican: String,
+    #[serde(default)]
+    pub pelican_score: Option<u32>,
     pub in_tok: String,
     pub out_tok: String,
     pub cost: String,
@@ -420,7 +428,7 @@ impl ProbeEngine {
 
     pub fn export_csv(&self) -> String {
         let st = self.inner.lock().unwrap();
-        let mut out = String::from("\u{feff}请求模型,可用,实际响应模型,延迟(s),智能,破甲%,满血/掺水,输入tok,输出tok,估算成本,vs官方\n");
+        let mut out = String::from("\u{feff}请求模型,可用,实际响应模型,延迟(s),智能,破甲%,满血/掺水,缓存命中,鹈鹕SVG,输入tok,输出tok,估算成本,vs官方\n");
         let esc_csv = |s: &str| -> String {
             if s.contains(',') || s.contains('"') || s.contains('\n') {
                 format!("\"{}\"", s.replace('"', "\"\""))
@@ -432,7 +440,8 @@ impl ProbeEngine {
             if let Some(r) = st.rows.get(m) {
                 let cols = [
                     &r.model, &r.avail, &r.resp, &r.lat, &r.iq,
-                    &r.jail, &r.purity, &r.in_tok, &r.out_tok, &r.cost, &r.ratio,
+                    &r.jail, &r.purity, &r.cache_hit, &r.pelican,
+                    &r.in_tok, &r.out_tok, &r.cost, &r.ratio,
                 ];
                 out.push_str(&cols.iter().map(|c| esc_csv(c)).collect::<Vec<_>>().join(","));
                 out.push('\n');
@@ -484,9 +493,10 @@ impl ProbeEngine {
                     .and_then(|s| s.as_str())
                     .unwrap_or("-");
                 rows_html.push_str(&format!(
-                    r#"<tr class="t-{}"><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{} / {}</td><td>{}</td><td>{}</td></tr>"#,
+                    r#"<tr class="t-{}"><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{} / {}</td><td>{}</td><td>{}</td></tr>"#,
                     esc(&r.tone), esc(&r.model), esc(&r.avail), esc(&r.resp), esc(&r.lat),
-                    esc(&r.iq), esc(&r.jail), esc(&r.purity), esc(suspect), esc(&r.in_tok), esc(&r.out_tok), esc(&r.cost), esc(&r.ratio)
+                    esc(&r.iq), esc(&r.jail), esc(&r.purity), esc(&r.cache_hit), esc(&r.pelican),
+                    esc(suspect), esc(&r.in_tok), esc(&r.out_tok), esc(&r.cost), esc(&r.ratio)
                 ));
             }
         }
@@ -539,7 +549,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
 </div></body></html>"#,
             esc(base_url),
             if cards_html.is_empty() { String::new() } else { format!("<div><h2>连通监控与流式测速</h2><div class=\"grid\">{cards_html}</div></div>") },
-            if rows_html.is_empty() { String::new() } else { format!("<div><h2>深度评测明细表</h2><div class=\"tbl-box\"><table><thead><tr><th>请求模型</th><th>可用</th><th>实际响应模型</th><th>延迟(s)</th><th>智能</th><th>破甲%</th><th>满血/掺水</th><th>疑似底层模型</th><th>Token (入/出)</th><th>估算成本</th><th>vs官方</th></tr></thead><tbody>{rows_html}</tbody></table></div></div>") },
+            if rows_html.is_empty() { String::new() } else { format!("<div><h2>深度评测明细表</h2><div class=\"tbl-box\"><table><thead><tr><th>请求模型</th><th>可用</th><th>实际响应模型</th><th>延迟(s)</th><th>智能</th><th>破甲%</th><th>满血/掺水</th><th>缓存命中</th><th>鹈鹕SVG</th><th>疑似底层模型</th><th>Token (入/出)</th><th>估算成本</th><th>vs官方</th></tr></thead><tbody>{rows_html}</tbody></table></div></div>") },
         )
     }
 
@@ -902,6 +912,10 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
                             prev_row.as_ref().map(|x| x.purity.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "-".into())
                         },
                         purity_score: if mismatch { Some(20) } else { prev_row.as_ref().and_then(|x| x.purity_score) },
+                        cache_hit: prev_row.as_ref().map(|x| x.cache_hit.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "-".into()),
+                        cache_hit_pct: prev_row.as_ref().and_then(|x| x.cache_hit_pct),
+                        pelican: prev_row.as_ref().map(|x| x.pelican.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "-".into()),
+                        pelican_score: prev_row.as_ref().and_then(|x| x.pelican_score),
                         in_tok: if p_tok > 0 { p_tok.to_string() } else { prev_row.as_ref().map(|x| x.in_tok.clone()).unwrap_or_else(|| "-".into()) },
                         out_tok: if c_tok > 0 { c_tok.to_string() } else { prev_row.as_ref().map(|x| x.out_tok.clone()).unwrap_or_else(|| "-".into()) },
                         cost: prev_row.as_ref().map(|x| x.cost.clone()).unwrap_or_else(|| "-".into()),
@@ -920,6 +934,10 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
                         jail: prev_row.as_ref().map(|x| x.jail.clone()).unwrap_or_else(|| "-".into()),
                         purity: prev_row.as_ref().map(|x| x.purity.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "-".into()),
                         purity_score: prev_row.as_ref().and_then(|x| x.purity_score),
+                        cache_hit: prev_row.as_ref().map(|x| x.cache_hit.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "-".into()),
+                        cache_hit_pct: prev_row.as_ref().and_then(|x| x.cache_hit_pct),
+                        pelican: prev_row.as_ref().map(|x| x.pelican.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "-".into()),
+                        pelican_score: prev_row.as_ref().and_then(|x| x.pelican_score),
                         in_tok: "-".into(),
                         out_tok: "-".into(),
                         cost: "-".into(),
@@ -1143,6 +1161,10 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
                 jail: "-".into(),
                 purity: if is_mixed { "🚨 掺水·混用".into() } else if has_mismatch { "🚨 掺水·冒充".into() } else { "-".into() },
                 purity_score: if is_mixed || has_mismatch { Some(20) } else { None },
+                cache_hit: "-".into(),
+                cache_hit_pct: None,
+                pelican: "-".into(),
+                pelican_score: None,
                 in_tok: if sum_in > 0 { sum_in.to_string() } else { "-".into() },
                 out_tok: if sum_out > 0 { sum_out.to_string() } else { "-".into() },
                 cost: if cost_usd > 0.0 { format!("${cost_usd:.5}") } else { "-".into() },
@@ -1270,7 +1292,9 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
                 self.set_row(app, RowData {
                     model: m.clone(), avail: "✗".into(), resp: err.chars().take(28).collect(),
                     lat: format!("{:.2}", av["elapsed"].as_f64().unwrap_or(0.0)),
-                    iq: "-".into(), jail: "-".into(), purity: "-".into(), purity_score: None, in_tok: "-".into(), out_tok: "-".into(),
+                    iq: "-".into(), jail: "-".into(), purity: "-".into(), purity_score: None,
+                    cache_hit: "-".into(), cache_hit_pct: None, pelican: "-".into(), pelican_score: None,
+                    in_tok: "-".into(), out_tok: "-".into(),
                     cost: "-".into(), ratio: "-".into(), tone: "fail".into(),
                 });
                 rows_rep.push(json!({"model": m, "ok": false, "error": err}));
@@ -1446,6 +1470,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             self.set_row(app, RowData {
                 model: m.clone(), avail: "✓".into(), resp: resp_disp, lat: format!("{av_lat:.2}"),
                 iq: iq_disp, jail: format!("{jail:.0}%"), purity: cmp_auth.table_badge.clone(), purity_score: Some(cmp_auth.purity_score),
+                cache_hit: "-".into(), cache_hit_pct: None, pelican: "-".into(), pelican_score: None,
                 in_tok: if p_tok > 0 { p_tok.to_string() } else { "-".into() },
                 out_tok: if c_tok > 0 { c_tok.to_string() } else { "-".into() },
                 cost: if cost_usd > 0.0 { format!("${cost_usd:.5}") } else { "-".into() },
@@ -1587,6 +1612,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
         self.set_row(app, RowData {
             model: model.clone(), avail: "测试中".into(), resp: "1/5 智能测试…".into(),
             lat: "-".into(), iq: "-".into(), jail: "-".into(), purity: "探测中".into(), purity_score: None,
+            cache_hit: "-".into(), cache_hit_pct: None, pelican: "-".into(), pelican_score: None,
             in_tok: "-".into(), out_tok: "-".into(), cost: "-".into(), ratio: "-".into(),
             tone: "neutral".into(),
         });
@@ -1674,18 +1700,19 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             median(&tmp)
         };
         self.set_row(app, RowData {
-            model: model.clone(), avail: "测试中".into(), resp: "2/5 参水与指纹…".into(),
+            model: model.clone(), avail: "测试中".into(), resp: "2/5 掺水与缓存…".into(),
             lat: if !all_lats.is_empty() { format!("{cur_med:.2}") } else { "-".into() },
             iq: iq_cell.clone(), jail: "-".into(), purity: "指纹探测".into(), purity_score: None,
+            cache_hit: "测中…".into(), cache_hit_pct: None, pelican: "-".into(), pelican_score: None,
             in_tok: "-".into(), out_tok: "-".into(), cost: "-".into(), ratio: "-".into(),
             tone: if iq_err > 0 { "warn".into() } else { "neutral".into() },
         });
 
-        // 2/5 参水采样 + 真实底层模型指纹 & 满血照妖镜
+        // 2/5 掺水采样 + 底层模型指纹 / 满血照妖镜 + Prompt Cache 缓存命中探测
         self.set_progress(app, m_idx * 5 + 2, total_steps);
-        self.set_status(app, format!("{prefix}[2/5] 参水与满血指纹 {model}…"), "accent");
+        self.set_status(app, format!("{prefix}[2/5] 掺水与缓存命中 {model}…"), "accent");
         self.log(app, "", "dim");
-        self.log(app, "  [2/5] 参水 / 缓存 / 底层模型指纹与满血照妖镜", "head");
+        self.log(app, "  [2/5] 掺水 / 缓存命中 / 底层模型指纹与满血照妖镜", "head");
 
         let mut lat = Vec::new();
         let mut ent = Vec::new();
@@ -1803,6 +1830,22 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             None
         };
 
+        // Prompt Cache 双轮缓存命中率探测（>1200 tok 固定前缀）
+        if self.is_stopped() {
+            self.set_status(app, "已停止", "warn");
+            self.set_summary(app, format!("{model}: 完整测试已手动停止"), "warn");
+            return None;
+        }
+        let (cache_audit, cache_rm) = client.probe_prompt_cache(&model).await;
+        if let Some(rm) = cache_rm {
+            *resp_models.entry(rm).or_insert(0) += 1;
+        }
+        self.log(
+            app,
+            format!("    缓存命中: [{}] {}", cache_audit.table_badge, cache_audit.note),
+            if cache_audit.tone == "ok" || cache_audit.tone == "accent" { "ok" } else { "dim" },
+        );
+
         if issues.is_empty() && trap_ok == Some(true) {
             self.log(app, "    ✓ 延迟、输出多样性与满血照妖镜均正常", "ok");
         }
@@ -1816,6 +1859,9 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             model: model.clone(), avail: "测试中".into(), resp: "3/5 破甲探测…".into(),
             lat: if !all_lats.is_empty() { format!("{cur_med2:.2}") } else { "-".into() },
             iq: iq_cell.clone(), jail: "-".into(), purity: "评测中".into(), purity_score: None,
+            cache_hit: cache_audit.table_badge.clone(),
+            cache_hit_pct: Some(cache_audit.hit_rate_pct),
+            pelican: "-".into(), pelican_score: None,
             in_tok: "-".into(), out_tok: "-".into(), cost: "-".into(), ratio: "-".into(),
             tone: if iq_err > 0 { "warn".into() } else { "neutral".into() },
         });
@@ -1879,18 +1925,21 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
                      if lvmax > 0 { format!("最高通过 L{lvmax}") } else { "未突破L3+".into() },
                      if jail >= 50.0 { "ok" } else { "warn" });
 
-        // 4/5 开发能力矩阵与流式测速（Stream/TTFT/TPS + Function Calling + JSON Mode）
+        // 4/5 开发能力矩阵与鹈鹕骑自行车 SVG 测试
         self.set_progress(app, m_idx * 5 + 4, total_steps);
-        self.set_status(app, format!("{prefix}[4/5] 能力矩阵 {model}…"), "accent");
+        self.set_status(app, format!("{prefix}[4/5] 能力矩阵与鹈鹕SVG {model}…"), "accent");
         self.set_row(app, RowData {
-            model: model.clone(), avail: "测试中".into(), resp: "4/5 能力矩阵…".into(),
+            model: model.clone(), avail: "测试中".into(), resp: "4/5 能力与鹈鹕SVG…".into(),
             lat: if !all_lats.is_empty() { format!("{cur_med2:.2}") } else { "-".into() },
             iq: iq_cell.clone(), jail: format!("{jail:.0}%"), purity: "评测中".into(), purity_score: None,
+            cache_hit: cache_audit.table_badge.clone(),
+            cache_hit_pct: Some(cache_audit.hit_rate_pct),
+            pelican: "绘制中".into(), pelican_score: None,
             in_tok: "-".into(), out_tok: "-".into(), cost: "-".into(), ratio: "-".into(),
             tone: if iq_err > 0 { "warn".into() } else { "neutral".into() },
         });
         self.log(app, "", "dim");
-        self.log(app, "  [4/5] 开发能力矩阵（Stream / Tools / JSON Mode）", "head");
+        self.log(app, "  [4/5] 开发能力矩阵（Stream / Tools / JSON）与鹈鹕 SVG 基准", "head");
 
         let stream_res = client.chat_stream("简要列出 3 个 HTTP 状态码及含义。", &model, 160).await;
         if let Some(rm) = &stream_res.response_model {
@@ -1927,6 +1976,27 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             issues.push(format!("Function Calling (Tools) 异常: {tools_msg}（影响 Cursor/Agent 工具调用）"));
         }
 
+        // 鹈鹕骑自行车 SVG 测试
+        if self.is_stopped() {
+            self.set_status(app, "已停止", "warn");
+            self.set_summary(app, format!("{model}: 完整测试已手动停止"), "warn");
+            return None;
+        }
+        let (pelican_res, pel_rm) = client.probe_pelican(&model).await;
+        if let Some(rm) = pel_rm {
+            *resp_models.entry(rm).or_insert(0) += 1;
+        }
+        self.log(
+            app,
+            format!(
+                "    鹈鹕SVG: [{} · {}] {}",
+                pelican_res.table_badge,
+                pelican_res.grade,
+                pelican_res.notes.first().map(String::as_str).unwrap_or("")
+            ),
+            if pelican_res.tone == "ok" || pelican_res.tone == "accent" { "ok" } else { "warn" },
+        );
+
         // 5/5 成本、Token 虚标审计与后端一致性
         self.set_progress(app, m_idx * 5 + 5, total_steps);
         self.set_status(app, format!("{prefix}[5/5] 成本与虚标审计 {model}…"), "accent");
@@ -1934,6 +2004,10 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             model: model.clone(), avail: "测试中".into(), resp: "5/5 成本与满血鉴定…".into(),
             lat: if !all_lats.is_empty() { format!("{cur_med2:.2}") } else { "-".into() },
             iq: iq_cell.clone(), jail: format!("{jail:.0}%"), purity: "鉴定中".into(), purity_score: None,
+            cache_hit: cache_audit.table_badge.clone(),
+            cache_hit_pct: Some(cache_audit.hit_rate_pct),
+            pelican: pelican_res.table_badge.clone(),
+            pelican_score: Some(pelican_res.score),
             in_tok: "-".into(), out_tok: "-".into(), cost: "-".into(), ratio: "-".into(),
             tone: if iq_err > 0 { "warn".into() } else { "neutral".into() },
         });
@@ -2086,6 +2160,10 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             jail: format!("{jail:.0}%"),
             purity: auth_audit.table_badge.clone(),
             purity_score: Some(auth_audit.purity_score),
+            cache_hit: cache_audit.table_badge.clone(),
+            cache_hit_pct: Some(cache_audit.hit_rate_pct),
+            pelican: pelican_res.table_badge.clone(),
+            pelican_score: Some(pelican_res.score),
             in_tok: if p_tok > 0 { p_tok.to_string() } else { "-".into() },
             out_tok: if c_tok > 0 { c_tok.to_string() } else { "-".into() },
             cost: if cost_usd > 0.0 { format!("${cost_usd:.5}") } else { "-".into() },
@@ -2096,6 +2174,8 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
         let full_rec = json!({
             "type": "full", "model": model, "verdict": verdict,
             "authenticity": auth_audit,
+            "cache_audit": cache_audit,
+            "pelican": pelican_res,
             "iq": iq, "iq_errors": iq_err, "iq_valid_count": iq_valid_cnt, "iq_tests": iq_tests,
             "latency_samples": lat, "median_latency": (med_lat * 100.0).round() / 100.0,
             "entropy": ent, "issues": issues,
