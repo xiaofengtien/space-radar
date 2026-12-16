@@ -36,8 +36,11 @@ pub fn save_profiles_list(list: &[StationProfile]) -> Result<(), String> {
     let p = profiles_path().ok_or_else(|| "无法定位用户配置目录".to_string())?;
     let json = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
     let tmp = p.with_extension("json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| format!("写入站点配置失败: {e}"))?;
-    std::fs::rename(tmp, p).map_err(|e| format!("保存站点配置失败: {e}"))?;
+    if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(&p, json).map_err(|e| format!("保存站点配置失败: {e}"))?;
     Ok(())
 }
 

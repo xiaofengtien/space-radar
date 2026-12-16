@@ -914,7 +914,12 @@
         state.rows.set(r.model, r);
         renderTable();
       });
-      await listen("probe:detail", (e) => { state.details[e.payload.model] = e.payload.detail; });
+      await listen("probe:detail", (e) => {
+        state.details[e.payload.model] = e.payload.detail;
+        if ($("drawer-backdrop").classList.contains("open") && state.currentDetailModel === e.payload.model) {
+          openDrawer(e.payload.model);
+        }
+      });
       await listen("probe:clear_table", () => { state.rows.clear(); state.rowOrder = []; state.details = {}; renderTable(); });
       await listen("probe:clear_log", () => { $("console").innerHTML = ""; });
     } catch (err) {

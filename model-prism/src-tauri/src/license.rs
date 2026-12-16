@@ -13,7 +13,7 @@ use tauri::{AppHandle, Emitter};
 pub const AUTH_API_BASE: &str = "https://auth.aaron2025.xyz";
 pub const CARD_PREFIX: &str = "PRSM-";
 pub const PRODUCT_ID: &str = "prism";
-pub const APP_VER: &str = "3.3.1";
+pub const APP_VER: &str = "3.3.2";
 const OFFLINE_GRACE_SEC: i64 = 24 * 3600;
 const HEARTBEAT_SEC: u64 = 300;
 const B32_ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -226,8 +226,9 @@ fn save_cache(rec: &LicenseRecord) {
     if let Some(p) = card_path() {
         if let Ok(s) = serde_json::to_string_pretty(rec) {
             let tmp = p.with_extension("json.tmp");
-            if std::fs::write(&tmp, s).is_ok() {
-                let _ = std::fs::rename(tmp, p);
+            if !(std::fs::write(&tmp, &s).is_ok() && std::fs::rename(&tmp, &p).is_ok()) {
+                let _ = std::fs::remove_file(&tmp);
+                let _ = std::fs::write(&p, &s);
             }
         }
     }

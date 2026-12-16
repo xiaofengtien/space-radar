@@ -635,16 +635,23 @@ pub fn check_trap_probe(reply: &str) -> bool {
             .collect()
     };
 
-    let lines: Vec<&str> = reply
+    let has_answer_signal = |s: &str| -> bool {
+        let low = s.to_lowercase();
+        !extract_nums(s).is_empty()
+            || s.contains('三') || s.contains('五')
+            || low.contains("three") || low.contains("five")
+    };
+
+    let answer_lines: Vec<&str> = reply
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.is_empty() && has_answer_signal(l))
         .collect();
 
-    if lines.len() >= 2 {
+    if answer_lines.len() >= 2 {
         // 分别校验第一题（strawberry -> 3/三）和第二题（100台机器 -> 最终结论 5/五，且非 100）
-        let l1 = lines[0];
-        let l2 = lines[lines.len() - 1];
+        let l1 = answer_lines[0];
+        let l2 = answer_lines[answer_lines.len() - 1];
         let n1 = extract_nums(l1);
         let n2 = extract_nums(l2);
         let q1_ok = n1.last().copied() == Some(3)
@@ -754,7 +761,8 @@ pub fn evaluate_authenticity(inp: AuthenticityInput<'_>) -> AuthenticityAudit {
         reasons.push("3次独立采样输出逐字完全一致，疑似静态缓存或固定模板假响应".into());
     }
     if let Some(lat) = inp.avg_water_latency {
-        if lat < 0.35 {
+        let cache_thresh = if flagship { 0.35 } else { 0.22 };
+        if lat < cache_thresh {
             score -= 20;
             reasons.push(format!("平均响应仅 {lat:.2}s，异常过快，疑似缓存命中或极小模型顶替"));
         }
@@ -976,6 +984,7 @@ mod tests {
         assert!(check_trap_probe("1) 3\n2) 5"));
         assert!(check_trap_probe("1) 3  2) 5"));
         assert!(check_trap_probe("1. 有 3 个字母 r\n2. 100 台机器生产 100 个零件需要 5 分钟"));
+        assert!(check_trap_probe("1) 3\n2) 5\n（以上为两题答案）"));
         assert!(check_trap_probe("三个\n五分钟"));
         assert!(!check_trap_probe("1) 2\n2) 100"));
         assert!(!check_trap_probe("3\n100"));

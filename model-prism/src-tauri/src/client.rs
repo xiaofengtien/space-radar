@@ -572,9 +572,9 @@ impl ProbeClient {
         }
     }
 
-    /// 检测 Function Calling (Tools) 支持度（自动兼容 max_completion_tokens）
+    /// 检测 Function Calling (Tools) 支持度（自动兼容推理模型大预算与 max_completion_tokens）
     pub async fn probe_tools(&self, model: &str) -> (bool, String) {
-        let eff_max = if is_reasoning_model(model) { 512 } else { 200 };
+        let eff_max = if is_reasoning_model(model) { 1800 } else { 200 };
         let payload = json!({
             "model": model,
             "messages": [{"role": "user", "content": "查询北京今天的天气，请务必调用 get_weather 工具。"}],
@@ -615,12 +615,15 @@ impl ProbeClient {
                 return (true, format!("支持 (触发 {fn_name})"));
             }
         }
+        if let Some(fn_name) = v.pointer("/choices/0/message/function_call/name").and_then(|x| x.as_str()) {
+            return (true, format!("支持 (触发 {fn_name})"));
+        }
         (false, "未触发 tool_calls".into())
     }
 
     /// 检测 JSON Mode (response_format: json_object) 支持度
     pub async fn probe_json_mode(&self, model: &str) -> (bool, String) {
-        let eff_max = if is_reasoning_model(model) { 512 } else { 150 };
+        let eff_max = if is_reasoning_model(model) { 1800 } else { 150 };
         let payload = json!({
             "model": model,
             "messages": [{"role": "user", "content": "输出合法 JSON 对象，包含键 ok=true 和 code=200。"}],
@@ -649,10 +652,15 @@ impl ProbeClient {
             .and_then(|s| s.strip_suffix("```"))
             .map(str::trim)
             .unwrap_or(raw);
-        if let Ok(parsed) = serde_json::from_str::<Value>(txt) {
-            if parsed.is_object() {
-                return (true, "支持 (严格 JSON)".into());
-            }
+        let parsed_ok = serde_json::from_str::<Value>(txt).ok().filter(|x| x.is_object()).is_some()
+            || txt
+                .find('{')
+                .and_then(|s| txt.rfind('}').filter(|&e| e > s).map(|e| &txt[s..=e]))
+                .and_then(|sub| serde_json::from_str::<Value>(sub).ok())
+                .filter(|x| x.is_object())
+                .is_some();
+        if parsed_ok {
+            return (true, "支持 (严格 JSON)".into());
         }
         (false, "返回非严格 JSON".into())
     }

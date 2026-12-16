@@ -15,7 +15,7 @@ use std::time::Instant;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Semaphore;
 
-pub const APP_VERSION: &str = "3.3.1";
+pub const APP_VERSION: &str = "3.3.2";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeartbeatPoint {
@@ -2004,7 +2004,17 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
 
         let is_inflated = token_audit.as_ref().map(|a| a.inflated).unwrap_or(false);
 
-        // 综合真伪 / 满血 / 掺水底层模型指纹鉴定
+        // 综合真伪 / 满血 / 掺水底层模型指纹鉴定（网络超时不误判为模型能力缺失）
+        let is_net_err = |msg: &str| msg.contains("超时") || msg.contains("网络连接") || msg.contains("已停止");
+        let tools_eval = if cap_matrix.tools { Some(true) } else if is_net_err(&tools_msg) { None } else { Some(false) };
+        let json_eval = if cap_matrix.json_mode { Some(true) } else if is_net_err(&json_msg) { None } else { Some(false) };
+        let stream_eval = if cap_matrix.stream {
+            Some(true)
+        } else if stream_res.error.as_deref().map(is_net_err).unwrap_or(false) {
+            None
+        } else {
+            Some(false)
+        };
         let auth_audit = evaluate_authenticity(AuthenticityInput {
             requested_model: &model,
             resp_models: &resp_list,
@@ -2018,9 +2028,9 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             identical_samples,
             identity_reply: if id_reply.is_empty() { None } else { Some(&id_reply) },
             trap_reply: if trap_reply.is_empty() { None } else { Some(&trap_reply) },
-            tools_ok: Some(cap_matrix.tools),
-            json_ok: Some(cap_matrix.json_mode),
-            stream_ok: Some(cap_matrix.stream),
+            tools_ok: tools_eval,
+            json_ok: json_eval,
+            stream_ok: stream_eval,
             token_inflated: is_inflated,
         });
         if auth_audit.is_watered {
