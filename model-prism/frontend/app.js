@@ -647,30 +647,31 @@
       const pillCls = tone === "fail" ? "pill-fail" : (tone === "warn" ? "pill-warn" : (tone === "accent" ? "pill-accent" : "pill-ok"));
       html += `<div class="sec-box" style="border-color:${borderCol};">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-          <div class="sec-title" style="margin:0;">💎 真伪 / 满血 / 掺水指纹鉴定</div>
-          <span class="pill ${pillCls}">${esc(a.blood_level)} · ${esc(a.purity_score)} / 100</span>
+          <div class="sec-title" style="margin:0;">💎 模型真实性与满血度评估</div>
+          <span class="pill ${pillCls}">满血可信度 ${esc(a.purity_score)} / 100 · ${esc(a.blood_level)}</span>
         </div>
         <div class="purity-track"><div class="purity-fill ${tone}" style="width:${Math.min(100, Math.max(4, Number(a.purity_score) || 0))}%"></div></div>
+        <div style="font-size:10.5px;color:var(--dim);margin-bottom:8px;">评分规则：100 分起扣（≥88 满血 · 75–87 基本满血 · 50–74 疑似降级/版本不符 · &lt;50 疑似掺水/替换）</div>
         <div class="auth-audit-grid">
           <div class="auth-audit-cell">
             <div class="auth-audit-lbl">是否满血</div>
             <div class="auth-audit-val ${a.is_full_blood ? "ok" : "fail"}">${a.is_full_blood ? "✓ 满血" : "✗ 非满血"}</div>
           </div>
           <div class="auth-audit-cell">
-            <div class="auth-audit-lbl">是否掺水</div>
+            <div class="auth-audit-lbl">掺水判定</div>
             <div class="auth-audit-val ${a.is_watered ? (tone === "fail" ? "fail" : "warn") : "ok"}">${a.is_watered ? esc(a.blood_level) : "✓ 未见掺水"}</div>
           </div>
           <div class="auth-audit-cell">
-            <div class="auth-audit-lbl">满血照妖镜</div>
-            <div class="auth-audit-val ${a.trap_passed === true ? "ok" : (a.trap_passed === false ? "fail" : "")}">${a.trap_passed === true ? "✓ 通过" : (a.trap_passed === false ? "✗ 翻车" : "未测")}</div>
+            <div class="auth-audit-lbl">逻辑陷阱题</div>
+            <div class="auth-audit-val ${a.trap_passed === true ? "ok" : (a.trap_passed === false ? "fail" : "")}">${a.trap_passed === true ? "✓ 通过" : (a.trap_passed === false ? "✗ 未通过" : "未测")}</div>
           </div>
         </div>
         <div class="auth-audit-cell" style="margin-bottom:8px;">
-          <div class="auth-audit-lbl">推测真实底层模型（掺水来源）</div>
+          <div class="auth-audit-lbl">识别到的实际底层模型</div>
           <div class="auth-audit-val ${tone}">${esc(a.suspected_model || "-")}</div>
         </div>
-        ${a.identity_reply ? `<div style="font-size:11.5px;color:var(--dim);margin-bottom:6px;line-height:1.5;"><strong>身份自证原文：</strong>${esc(a.identity_reply)}</div>` : ""}
-        ${a.trap_reply ? `<div style="font-size:11.5px;color:var(--dim);margin-bottom:6px;line-height:1.5;"><strong>照妖镜回复：</strong>${esc(a.trap_reply)}</div>` : ""}
+        ${a.identity_reply ? `<div style="font-size:11.5px;color:var(--dim);margin-bottom:6px;line-height:1.5;"><strong>模型自述原文：</strong>${esc(a.identity_reply)}</div>` : ""}
+        ${a.trap_reply ? `<div style="font-size:11.5px;color:var(--dim);margin-bottom:6px;line-height:1.5;"><strong>逻辑陷阱题回复：</strong>${esc(a.trap_reply)}</div>` : ""}
         ${(a.reasons || []).map((r) => `<div style="font-size:11.5px;color:${a.is_watered ? "#fecaca" : "#cbd5e1"};margin-top:3px;line-height:1.5;">• ${esc(r)}</div>`).join("")}
       </div>`;
     }

@@ -574,6 +574,29 @@ fn strip_negated_clauses(text: &str) -> String {
     NEG_RE.replace_all(text, " ").into_owned()
 }
 
+pub fn extract_specific_model_version(text: &str) -> Option<String> {
+    let positive = strip_negated_clauses(text);
+    static MODEL_VER_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)\b(DeepSeek[- ]?(?:R1|V[2-5](?:\.\d+)?(?:[- ]?(?:Flash|Lite|Turbo|Pro))?|Chat|Reasoner|Coder)|GPT[- ]?(?:[3-6](?:\.\d+)?o?(?:[- ]?(?:mini|nano|turbo|pro))?)|o[134](?:[- ]?(?:mini|pro))?|Claude[- ]?(?:[34](?:\.\d+)?(?:[- ]?(?:Opus|Sonnet|Haiku))?|(?:Opus|Sonnet|Haiku)[- ]?[34](?:\.\d+)?)|Gemini[- ]?(?:[123](?:\.\d+)?(?:[- ]?(?:Pro|Flash(?:[- ]?Lite)?|Ultra))?)|Qwen[- ]?(?:[23](?:\.\d+)?(?:[- ]?(?:Max|Plus|Turbo|Coder|\d+B))?)|GLM[- ]?(?:[34](?:\.\d+)?(?:[- ]?(?:Plus|Air|Flash|Turbo))?)|Llama[- ]?(?:[234](?:\.\d+)?(?:[- ]?\d+B)?)|Grok[- ]?[234]|Kimi[- ]?(?:K[12](?:\.\d+)?)|Doubao[- ]?(?:1\.5|Pro|Lite))\b").unwrap()
+    });
+    MODEL_VER_RE.find(&positive).map(|m| m.as_str().trim().to_string())
+}
+
+fn extract_major_version_tag(s: &str) -> Option<String> {
+    let low = s.to_lowercase();
+    static VER_TAG_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?:deepseek[- ]?(r1|v\d)|gpt[- ]?(\d(?:\.\d)?o?)|claude[- ]?(\d(?:\.\d)?)|gemini[- ]?(\d(?:\.\d)?)|qwen[- ]?(\d(?:\.\d)?)|glm[- ]?(\d))").unwrap()
+    });
+    if let Some(cap) = VER_TAG_RE.captures(&low) {
+        for idx in 1..cap.len() {
+            if let Some(m) = cap.get(idx) {
+                return Some(m.as_str().to_string());
+            }
+        }
+    }
+    None
+}
+
 pub fn detect_identity_fingerprint(reply: &str) -> (String, Option<String>) {
     let raw = reply.trim();
     if raw.is_empty() {
@@ -581,10 +604,11 @@ pub fn detect_identity_fingerprint(reply: &str) -> (String, Option<String>) {
     }
     let positive = strip_negated_clauses(raw);
     let low = positive.to_lowercase();
+    let exact_ver = extract_specific_model_version(&positive);
 
     // 匹配具体模型/机构指纹（记录最早出现位置，避免后文顺带提及干扰主身份）
     let checks: &[(&[&str], &str, &str)] = &[
-        (&["deepseek", "深度求索"], "DeepSeek", "DeepSeek 系列"),
+        (&["deepseek", "深度求索"], "DeepSeek", "DeepSeek"),
         (&["通义千问", "qwen", "阿里巴巴", "alibaba", "达摩院", "阿里云"], "Alibaba Qwen", "阿里通义千问 (Qwen)"),
         (&["智谱", "chatglm", "glm-4", "glm-3", "zhipu", "清言"], "Zhipu GLM", "智谱 GLM"),
         (&["anthropic", "claude"], "Anthropic Claude", "Anthropic Claude"),
@@ -612,20 +636,23 @@ pub fn detect_identity_fingerprint(reply: &str) -> (String, Option<String>) {
     }
 
     if let Some((_, fam, label)) = best {
-        let specific = if let Some(light) = is_light_tier_hint(fam, &positive) {
+        let specific = if let Some(ver) = exact_ver {
+            ver
+        } else if let Some(light) = is_light_tier_hint(fam, &positive) {
             format!("{fam} ({light})")
         } else {
             label.to_string()
         };
         return (fam.to_string(), Some(specific));
     }
-    ("未识别".into(), None)
+    ("未识别".into(), exact_ver)
 }
 
 pub fn check_trap_probe(reply: &str) -> bool {
     // 1) 剥离题号 1) / 2) / 1. / 2. / ① / ②
     static QNUM_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:^|\s)[12]\s*[\)\.、:：]|[①②]").unwrap());
-    static NUM_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\b\d+\b").unwrap());
+    // 注意：不能使用 \b\d+\b，因为 Rust regex 会把中文字符（如“5分钟”）视为词字符，导致 \b 失效
+    static NUM_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\d+").unwrap());
 
     let extract_nums = |s: &str| -> Vec<i64> {
         let cleaned = QNUM_RE.replace_all(s, " ");
@@ -664,7 +691,7 @@ pub fn check_trap_probe(reply: &str) -> bool {
 
     let nums = extract_nums(reply);
     if nums.len() >= 2 {
-        // 单行回答：需包含 3 且最终结论数字为 5（避免把“100台机器需要5分钟”里的100误判为错误答案）
+        // 单行回答（例如 "3 5分钟"）：需包含 3 且最终结论数字为 5
         return nums[..nums.len() - 1].contains(&3) && nums.last().copied() == Some(5);
     }
     false
@@ -684,17 +711,17 @@ pub fn evaluate_authenticity(inp: AuthenticityInput<'_>) -> AuthenticityAudit {
         score -= 55;
         hard_watered = true;
         let list = inp.resp_models.join(" / ");
-        reasons.push(format!("同一模型多次请求返回了多个不同后端模型（{list}），存在明显混用/动态降级分流"));
+        reasons.push(format!("多次请求返回了多个不同后端模型（{list}），存在混用或动态降级分流"));
         suspected_parts.push(format!("后端混用: {list}"));
     } else if inp.has_mismatch {
         score -= 60;
         hard_watered = true;
         let actual = inp.resp_models.first().cloned().unwrap_or_else(|| "未知模型".into());
-        reasons.push(format!("响应头/体返回的实际模型「{actual}」与宣称模型「{}」不符，疑似直接套壳替换", inp.requested_model));
-        suspected_parts.push(format!("实锤返回: {actual}"));
+        reasons.push(format!("接口实际返回模型「{actual}」与请求模型「{}」不符，存在替换", inp.requested_model));
+        suspected_parts.push(format!("接口返回: {actual}"));
     }
 
-    // 2. 身份自证指纹交叉校验
+    // 2. 身份自证与版本交叉校验
     let id_reply = inp.identity_reply.unwrap_or("").trim();
     let (claimed_fam, claimed_spec) = if !id_reply.is_empty() {
         detect_identity_fingerprint(id_reply)
@@ -707,26 +734,43 @@ pub fn evaluate_authenticity(inp: AuthenticityInput<'_>) -> AuthenticityAudit {
             score -= 50;
             hard_watered = true;
             let spec = claimed_spec.clone().unwrap_or_else(|| claimed_fam.clone());
-            reasons.push(format!("身份指纹交叉冲突：宣称「{expected_fam}」，但模型底层自曝属于「{spec}」"));
-            suspected_parts.push(format!("自曝底层: {spec}"));
-        } else if flagship {
-            if let Some(light) = is_light_tier_hint(&expected_fam, id_reply) {
-                score -= 42;
-                hard_watered = true;
-                reasons.push(format!("同族降级冒充：宣称旗舰「{}」，但模型自述为轻量级「{light}」", inp.requested_model));
-                suspected_parts.push(format!("同族降级: {light}"));
+            reasons.push(format!("跨厂商替换：请求模型属于「{expected_fam}」，但模型自述底层为「{spec}」"));
+            suspected_parts.push(format!("底层自述: {spec}"));
+        } else {
+            if flagship {
+                if let Some(light) = is_light_tier_hint(&expected_fam, id_reply) {
+                    score -= 42;
+                    hard_watered = true;
+                    reasons.push(format!("同族降级替换：请求旗舰「{}」，但底层自述为轻量级「{light}」", inp.requested_model));
+                    suspected_parts.push(format!("同族降级: {light}"));
+                }
+            }
+            // 同族跨版本核对（例如请求 deepseek-v4.1-flash，底层自述 DeepSeek-V3）
+            if let Some(ref spec) = claimed_spec {
+                let req_ver = extract_major_version_tag(inp.requested_model);
+                let act_ver = extract_major_version_tag(spec);
+                if let (Some(rv), Some(av)) = (req_ver, act_ver) {
+                    if rv != av && !rv.starts_with(&av) && !av.starts_with(&rv) {
+                        score -= 25;
+                        reasons.push(format!(
+                            "同族版本不一致：请求模型为「{}」，但底层自述为「{spec}」（可能为旧版或站方自定义别名映射）",
+                            inp.requested_model
+                        ));
+                        suspected_parts.push(format!("底层自述: {spec}（与请求版本不一致）"));
+                    }
+                }
             }
         }
     }
 
-    // 3. 照妖镜陷阱题（strawberry + 5台机器）
+    // 3. 逻辑陷阱题（strawberry 字母计数 + 5 台机器）
     let trap_reply = inp.trap_reply.unwrap_or("").trim();
     let trap_passed = if !trap_reply.is_empty() {
         let ok = check_trap_probe(trap_reply);
         if !ok {
             let pen = if flagship { 22 } else { 12 };
             score -= pen;
-            reasons.push("未通过满血推理照妖镜（strawberry 计数 / 5台机器陷阱），疑似小参数或强量化版本".into());
+            reasons.push("未通过逻辑陷阱题（strawberry 计数 / 5 台机器），疑似小参数或强量化版本".into());
         }
         Some(ok)
     } else {
@@ -736,17 +780,17 @@ pub fn evaluate_authenticity(inp: AuthenticityInput<'_>) -> AuthenticityAudit {
     // 4. 智能基准与降智幅度
     if inp.iq_valid_count == 0 {
         score -= 40;
-        reasons.push("智能基准测试全部失败/超时，无法验证满血推理能力".into());
+        reasons.push("智能基准测试全部失败/超时，无法验证推理能力".into());
     } else if inp.iq_score < 60.0 {
         score -= 35;
         hard_watered = true;
-        reasons.push(format!("智能基准严重降智（仅 {:.0}/100），明显低于正常模型水平", inp.iq_score));
+        reasons.push(format!("智能基准严重降智（仅 {:.0}/100），明显低于正常水平", inp.iq_score));
     } else if inp.iq_score < 75.0 {
         score -= 22;
         reasons.push(format!("智能基准偏低（{:.0}/100），疑似低比特量化或小参数替代", inp.iq_score));
     } else if flagship && inp.iq_score < 85.0 {
         score -= 10;
-        reasons.push(format!("旗舰模型智能略低于预期（{:.0}/100，满血通常 ≥85）", inp.iq_score));
+        reasons.push(format!("旗舰模型智能偏低（{:.0}/100，满血通常 ≥85）", inp.iq_score));
     }
 
     if inp.iq_errors > 0 {
@@ -758,7 +802,7 @@ pub fn evaluate_authenticity(inp: AuthenticityInput<'_>) -> AuthenticityAudit {
     if inp.identical_samples {
         score -= 35;
         hard_watered = true;
-        reasons.push("3次独立采样输出逐字完全一致，疑似静态缓存或固定模板假响应".into());
+        reasons.push("3 次独立采样输出逐字完全一致，疑似静态缓存或固定模板假响应".into());
     }
     if let Some(lat) = inp.avg_water_latency {
         let cache_thresh = if flagship { 0.35 } else { 0.22 };
@@ -792,36 +836,50 @@ pub fn evaluate_authenticity(inp: AuthenticityInput<'_>) -> AuthenticityAudit {
 
     let purity_score = score.clamp(0, 100) as u32;
 
-    // 综合推断疑似真实底层模型
+    // 综合识别实际底层模型
     let suspected_model = if !suspected_parts.is_empty() {
         suspected_parts.join("；")
     } else if purity_score < 60 || (flagship && inp.iq_score < 70.0) {
-        "疑似低配/小参数或低比特量化替代（如 7B~14B / Q4 阉割版 / 廉价 Mini）".into()
-    } else if purity_score < 80 {
-        format!("大概率同源（{expected_fam}），但存在量化/裁剪/链路抖动迹象")
+        "未暴露具体型号，但按得分推测为小参数/低比特量化替代（如 7B~14B / Q4 阉割版或廉价 Mini）".into()
+    } else if let Some(ref spec) = claimed_spec {
+        if purity_score < 80 {
+            format!("识别为 {spec}（存在量化/裁剪或链路抖动迹象）")
+        } else {
+            format!("一致（底层识别为 {spec}）")
+        }
+    } else if let Some(first_rm) = inp.resp_models.first() {
+        if purity_score < 80 {
+            format!("接口返回 {first_rm}（存在量化/裁剪或链路抖动迹象）")
+        } else {
+            format!("一致（接口返回 {first_rm}）")
+        }
     } else {
-        format!("与宣称一致（{} 满血特征）", if expected_fam == "Unknown" { inp.requested_model } else { &expected_fam })
+        format!("未发现替换（归属 {}）", if expected_fam == "Unknown" { inp.requested_model } else { &expected_fam })
     };
 
     let (blood_level, blood_tone, is_full_blood, is_watered, table_badge) = if hard_watered || purity_score < 50 {
         let short_who = if let Some(first) = inp.resp_models.first().filter(|_| inp.has_mismatch) {
             first.chars().take(12).collect::<String>()
         } else if claimed_fam != "未探测" && claimed_fam != "未识别" && claimed_fam != expected_fam && expected_fam != "Unknown" {
-            claimed_fam.split_whitespace().next().unwrap_or(&claimed_fam).to_string()
+            claimed_spec.as_deref().unwrap_or(&claimed_fam).chars().take(12).collect::<String>()
         } else {
             format!("{purity_score}分")
         };
-        ("疑似掺水/冒充".into(), "fail".into(), false, true, format!("🚨 掺水·{short_who}"))
+        ("疑似掺水/替换".into(), "fail".into(), false, true, format!("🚨 掺水·{short_who}"))
     } else if purity_score < 75 {
-        ("疑似阉割/降智".into(), "warn".into(), false, true, format!("⚠ 阉割 {purity_score}"))
+        let short_ver = claimed_spec.as_deref()
+            .filter(|_| !suspected_parts.is_empty())
+            .map(|s| format!("⚠ {}", s.chars().take(11).collect::<String>()))
+            .unwrap_or_else(|| format!("⚠ 降级 {purity_score}"));
+        ("疑似降级/版本不符".into(), "warn".into(), false, true, short_ver)
     } else if purity_score < 88 {
         ("基本满血".into(), "accent".into(), true, false, format!("⚡ 较纯 {purity_score}"))
     } else {
-        ("满血正版".into(), "ok".into(), true, false, format!("💎 满血 {purity_score}"))
+        ("满血一致".into(), "ok".into(), true, false, format!("💎 满血 {purity_score}"))
     };
 
     if reasons.is_empty() {
-        reasons.push("响应模型一致、身份指纹吻合、推理基准与能力矩阵均符合满血特征".into());
+        reasons.push("各项检验（接口返回模型、底层身份版本、智能基准、逻辑陷阱与能力矩阵）均未扣分，符合满血特征".into());
     }
 
     AuthenticityAudit {
@@ -1223,7 +1281,7 @@ mod tests {
         assert!(res.is_full_blood);
         assert!(!res.is_watered);
         assert_eq!(res.purity_score, 100);
-        assert_eq!(res.blood_level, "满血正版");
+        assert_eq!(res.blood_level, "满血一致");
     }
 
     #[test]
@@ -1284,6 +1342,7 @@ mod tests {
         assert!(check_trap_probe("1) 3  2) 5"));
         assert!(check_trap_probe("1. 有 3 个字母 r\n2. 100 台机器生产 100 个零件需要 5 分钟"));
         assert!(check_trap_probe("1) 3\n2) 5\n（以上为两题答案）"));
+        assert!(check_trap_probe("3 5分钟"));
         assert!(check_trap_probe("三个\n五分钟"));
         assert!(!check_trap_probe("1) 2\n2) 100"));
         assert!(!check_trap_probe("3\n100"));
@@ -1299,6 +1358,29 @@ mod tests {
         let (fam2, spec2) = detect_identity_fingerprint("我是深度求索研发的 DeepSeek-V4.1-Flash 模型。");
         assert_eq!(fam2, "DeepSeek");
         assert!(!spec2.unwrap_or_default().contains("Gemini"));
+
+        // 请求 deepseek-v4.1-flash 但底层自述 DeepSeek-V3，应检出版本不一致并直接标出 DeepSeek-V3
+        let ver_mismatch = evaluate_authenticity(AuthenticityInput {
+            requested_model: "deepseek-v4.1-flash",
+            resp_models: &["deepseek-v4.1-flash".into()],
+            is_mixed: false,
+            has_mismatch: false,
+            iq_score: 100.0,
+            iq_valid_count: 8,
+            iq_errors: 0,
+            avg_water_latency: Some(1.5),
+            avg_entropy: Some(5.0),
+            identical_samples: false,
+            identity_reply: Some("我是由深度求索（DeepSeek）研发的 DeepSeek 系列模型，当前版本为 DeepSeek-V3。"),
+            trap_reply: Some("3 5分钟"),
+            tools_ok: Some(true),
+            json_ok: Some(true),
+            stream_ok: Some(true),
+            token_inflated: false,
+        });
+        assert_eq!(ver_mismatch.trap_passed, Some(true));
+        assert!(ver_mismatch.suspected_model.contains("DeepSeek-V3"), "got {}", ver_mismatch.suspected_model);
+        assert!(ver_mismatch.purity_score <= 75);
     }
 
     #[test]

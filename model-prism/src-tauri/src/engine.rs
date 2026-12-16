@@ -15,7 +15,7 @@ use std::time::Instant;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Semaphore;
 
-pub const APP_VERSION: &str = "3.3.3";
+pub const APP_VERSION: &str = "3.3.4";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeartbeatPoint {
@@ -1708,11 +1708,11 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             tone: if iq_err > 0 { "warn".into() } else { "neutral".into() },
         });
 
-        // 2/5 掺水采样 + 底层模型指纹 / 满血照妖镜 + Prompt Cache 缓存命中探测
+        // 2/5 掺水采样 + 底层模型身份核验 / 逻辑陷阱 + Prompt Cache 缓存命中探测
         self.set_progress(app, m_idx * 5 + 2, total_steps);
         self.set_status(app, format!("{prefix}[2/5] 掺水与缓存命中 {model}…"), "accent");
         self.log(app, "", "dim");
-        self.log(app, "  [2/5] 掺水 / 缓存命中 / 底层模型指纹与满血照妖镜", "head");
+        self.log(app, "  [2/5] 掺水 / 缓存命中 / 底层模型版本与逻辑陷阱校验", "head");
 
         let mut lat = Vec::new();
         let mut ent = Vec::new();
@@ -1818,15 +1818,15 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
             self.log(
                 app,
                 format!(
-                    "    满血照妖镜: [{}] 答: {}",
-                    if ok { "✓ 通过" } else { "✗ 翻车" },
+                    "    逻辑陷阱题: [{}] 答: {}",
+                    if ok { "✓ 通过" } else { "✗ 未通过" },
                     trap_reply.replace('\n', " / ").chars().take(60).collect::<String>()
                 ),
                 if ok { "ok" } else { "warn" },
             );
             Some(ok)
         } else {
-            self.log(app, format!("    满血照妖镜: [ERR] {}", trap_res.error.as_deref().unwrap_or("无回复")), "warn");
+            self.log(app, format!("    逻辑陷阱题: [ERR] {}", trap_res.error.as_deref().unwrap_or("无回复")), "warn");
             None
         };
 
@@ -1847,7 +1847,7 @@ tr.t-mixed{{background:rgba(239,68,68,.12)}}
         );
 
         if issues.is_empty() && trap_ok == Some(true) {
-            self.log(app, "    ✓ 延迟、输出多样性与满血照妖镜均正常", "ok");
+            self.log(app, "    ✓ 延迟、输出多样性与逻辑陷阱题均正常", "ok");
         }
 
         let cur_med2 = {
